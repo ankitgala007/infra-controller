@@ -47,6 +47,41 @@ func TestAPIDpuExtensionServiceObservabilityConfigPrometheus_Validate(t *testing
 	}
 }
 
+// TestValidateDpfHelmChartData verifies that REST accepts the same namespace
+// values as Core so valid registrations reach reconciliation and malformed names fail early.
+func TestValidateDpfHelmChartData(t *testing.T) {
+	// Keep the rest of the Helm data valid so each case isolates namespace validation.
+	const helmData = `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":%s}`
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		wantErr   bool
+	}{
+		// An explicit null selects the default namespace.
+		{name: "null", namespace: `null`},
+		// A digit may start the label, and a 63-byte label still fits.
+		{name: "63-byte label", namespace: fmt.Sprintf("%q", "1-"+strings.Repeat("a", 61))},
+		// An empty name is invalid even though null selects the default.
+		{name: "empty", namespace: `""`, wantErr: true},
+		// A dotted subdomain is valid in other Kubernetes fields but cannot name a namespace.
+		{name: "dotted name", namespace: `"tenant.workloads"`, wantErr: true},
+		// A hyphen may appear inside the name but cannot end it.
+		{name: "trailing hyphen", namespace: `"tenant-"`, wantErr: true},
+		// A syntactically valid label fails when it exceeds the byte limit.
+		{name: "64-byte label", namespace: fmt.Sprintf("%q", strings.Repeat("a", 64)), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Check the validation result from the shared create and update parser.
+			err := ValidateDpfHelmChartData([]byte(fmt.Sprintf(helmData, tc.namespace)))
+			if tc.wantErr {
+				require.ErrorContains(t, err, "namespace must be a DNS label")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 	validUUID := uuid.New().String()
 
