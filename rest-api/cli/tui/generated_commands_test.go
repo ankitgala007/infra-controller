@@ -1367,6 +1367,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "rule Site selection", run: testGeneratedRuleGet_ResolvesSiteBeforeRule},
 		{name: "rule JSON input", run: testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite},
 		{name: "rack and tray Site selection", run: testGeneratedRackAndTrayPaths_SelectSiteBeforeResource},
+		{name: "tray state MAC selectors", run: testGeneratedTrayState_ExplicitMAC},
 		{name: "optional query filters", run: testGeneratedOptionalQueryFiltersAreNotForced},
 		{name: "guided create resource names", run: testGeneratedTUICommandGuidedBodyResolvesNamesToIDs},
 		{name: "resource selectors", run: testRunGeneratedTUICommand_ResourceSelectors},
@@ -1560,6 +1561,51 @@ func TestResolveGeneratedResource_MatchesCaseByResourceType(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, test.wantID, item.ID)
+		})
+	}
+}
+
+// testGeneratedTrayState_ExplicitMAC protects access to an inventory
+// tray that has no managed ID, without requiring a successful tray list first.
+func testGeneratedTrayState_ExplicitMAC(t *testing.T) {
+	const mac = "aa:bb:cc:dd:ee:ff"
+	for _, test := range []struct {
+		command  string
+		endpoint string
+	}{
+		// Firmware must send the MAC directly to its read endpoint.
+		{command: "tray firmware-state get", endpoint: "firmware"},
+		// Power also accepts MACs at the API, even before inventory assigns a managed ID.
+		{command: "tray power-state get", endpoint: "power"},
+	} {
+		t.Run(test.endpoint, func(t *testing.T) {
+			path := "/v2/org/acme/nico/tray/" + mac + "/" + test.endpoint
+			requests := make(chan string, 10)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.Method + " " + r.URL.Path
+				assert.Equal(t, "site-1", r.URL.Query().Get("siteId"))
+				if r.Method != http.MethodGet || r.URL.Path != path {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, err := io.WriteString(w, `{"id":null,"type":"NVSwitch","rackId":null,"actual":{},"desired":{},"operations":{}}`)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope = Scope{SiteID: "site-1", SiteName: "Site One"}
+
+			command := requireTUICommand(t, test.command)
+			var runErr error
+			output := captureStdout(func() {
+				runErr = command.Run(session, []string{mac})
+			})
+
+			require.NoError(t, runErr)
+			assert.Contains(t, output, "NVSwitch")
+			require.Len(t, requests, 1, "an explicit MAC bypasses inventory-name resolution")
+			assert.Equal(t, "GET "+path, <-requests)
 		})
 	}
 }

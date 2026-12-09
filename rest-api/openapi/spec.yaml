@@ -18469,6 +18469,71 @@ paths:
         in: path
         required: true
         description: Component ID or component MAC address
+    get:
+      summary: Get Tray firmware state
+      operationId: get-tray-firmware-state
+      description: |-
+        Read live installed firmware, effective expected firmware, recorded Core actions, and outstanding Flow firmware tasks for a compute tray, NVLink switch, or power shelf. Accepts the same component ID or BMC/PMC MAC selector as tray inventory. This request does not start an update.
+
+        Org must have an Infrastructure Provider entity. User must have the Provider Admin role in that Org. The Site must belong to that Provider and have the `flow` capability enabled.
+
+        Each section is collected independently. Installed versions, effective expectations, saved requests, backend jobs, and task status can describe different instants. They do not establish whole-update completion, which image is active or staged, or a universal compliance verdict. A `Running` Flow task does not prove hardware dispatch or correlate to a Core action. A failed Core read makes all three Core sections unavailable, while Flow tasks remain independently available.
+
+        All response fields are present. Null indicates unavailable or inapplicable information as documented on each field. Successful empty collections are arrays; unavailable evidence has an explicit read error. An unimplemented Core read or absent evidence reports `Unsupported` in the affected sections. Core read timeouts report `DeadlineExceeded`. Other Core read failures, including permission denials and unavailable dependencies, report `ReadFailed`; a permission denial alone does not identify an older Core. A wrong component identity or entry count in Core's top-level reply reports `InvalidResponse`. A Flow service or site-agent proxy that does not support this read returns HTTP 501.
+
+        Component and rack IDs are external inventory identifiers. A tray can be read by MAC before it has a managed component ID. Task targets use retained inventory, including soft-deleted rows, at read time; they are not historical copies saved with the task. Internal hardware UUIDs are never substituted for external IDs. Unavailable target identities set the task's `rackId` and `targets` to null with a `targetsError`, while preserving the task's other fields.
+
+        Tray tasks include only recorded membership within the tray's current rack; firmware work on a shelf does not imply work on other rack members. More than 256 outstanding firmware tasks across that rack makes `operations.tasks` unavailable with `tasksError: LimitExceeded`, before filtering for this tray. The separate waiting-context limit is 256 nonterminal tasks of all types across the rack; exceeding it sets `waitingContext.error: LimitExceeded` while retaining the firmware tasks.
+
+        Flow limits the encoded proxy response to 1,991,680 bytes, independently of HTTP response size. On overflow, it first removes populated waiting references, then successful external target identities, then the complete task section, reporting `LimitExceeded` at each affected section. Existing errors in retained sections are preserved and target selections are never truncated. If the remaining response still exceeds the allowance, the request fails with HTTP 429.
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site that owns the tray.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Tray firmware state, including independently unavailable sections.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrayFirmwareState'
+        '400':
+          description: The Org has no Infrastructure Provider, the site selector is invalid, missing, or names a site that does not exist, the component selector is empty or malformed, or the selected component type does not support firmware state reads.
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: No tray matches the component ID or MAC address.
+          $ref: '#/components/responses/GenericHttpError'
+        '412':
+          description: Flow is disabled for the Site, or the selector matches multiple trays.
+          $ref: '#/components/responses/GenericHttpError'
+        '429':
+          description: Request throttling, or the encoded Flow response still exceeds its allowance after the task section is removed. Retrying may resolve throttling, but an unchanged oversized response requires reducing the returned data.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Internal or dependency failure.
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The Site's Flow service or site-agent proxy does not implement the firmware state read.
+          $ref: '#/components/responses/GenericHttpError'
+        '502':
+          description: Flow returned a response without tray firmware state.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: The Site's Flow service or inventory is unavailable.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: The Flow inventory read or proxy execution reached its deadline, or the REST caller stopped waiting. A deadline in an independently collected section can instead appear as a read error in an HTTP 200 response.
+          $ref: '#/components/responses/GatewayTimeoutError'
+      tags:
+        - Tray
     patch:
       summary: Firmware update a Tray
       operationId: firmware-update-tray
@@ -31648,6 +31713,70 @@ components:
           actionsError: NotLinked
           tasks: []
           tasksError: null
+    TrayFirmwareState:
+      title: TrayFirmwareState
+      type: object
+      description: Firmware information for one tray, using external inventory identifiers. Readable by MAC before a managed
+        component ID exists; unavailable IDs are null without an internal UUID or MAC fallback.
+      required:
+        - id
+        - type
+        - rackId
+        - actual
+        - desired
+        - operations
+      properties:
+        id:
+          type:
+          - string
+          - 'null'
+          description: External inventory component ID, matching the tray's ID. Null until the inventory member has a
+            managed Core identity or when the service or proxy does not supply the ID.
+        type:
+          type: string
+          description: Tray type; `Unknown` is reserved for an unrecognized service value.
+          enum:
+          - Compute
+          - NVSwitch
+          - PowerShelf
+          - Unknown
+        rackId:
+          type:
+          - string
+          - 'null'
+          description: External inventory ID of the tray's assigned rack, including a retained soft-deleted rack.
+            Null without rack assignment, when its external identity cannot be read, or when the service or proxy
+            does not supply the ID.
+        actual:
+          $ref: '#/components/schemas/FirmwareObservation'
+        desired:
+          $ref: '#/components/schemas/ExpectedFirmware'
+        operations:
+          $ref: '#/components/schemas/FirmwareOperations'
+      example:
+        id: null
+        type: NVSwitch
+        rackId: rack-01
+        actual:
+          source: null
+          observed: null
+          entries: []
+          error: NotLinked
+        desired:
+          source: null
+          observed: null
+          host: null
+          comparisons: null
+          error: NotLinked
+        operations:
+          actions: []
+          actionsError:
+            read: NotLinked
+            stored: null
+            rackContext: null
+            backend: null
+          tasks: []
+          tasksError: null
     FirmwareObservation:
       title: FirmwareObservation
       type: object
@@ -31910,7 +32039,9 @@ components:
           - $ref: '#/components/schemas/FirmwareReadError'
           - type: 'null'
           description: Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means
-            the tray has no linked rack; `LimitExceeded` means the list exceeded a service bound. Other read failures retain
+            the tray has no linked rack. `LimitExceeded` means more than 256 outstanding firmware tasks exist across the rack
+            (before tray filtering), or the encoded Flow response still exceeds its size allowance after optional references
+            and external target identities are removed. Other read failures retain
             their reported category. This does not describe the result of executing a task.
       example:
         actions:
@@ -32546,7 +32677,8 @@ components:
           - CDU
         componentIds:
           type: array
-          description: External inventory component IDs in recorded selection order.
+          description: External inventory component IDs resolved in ascending recorded internal UUID order within each
+            component type. This is neither alphabetical external-ID order nor the submitted selection order.
           items:
             type: string
       example:

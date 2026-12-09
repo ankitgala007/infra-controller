@@ -11,6 +11,38 @@ import (
 	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
 )
 
+// APITrayFirmwareState combines independently available firmware evidence for one
+// inventory member. Missing external IDs stay nil; Flow UUIDs are not public IDs.
+type APITrayFirmwareState struct {
+	// ID is the managed component's external inventory ID, or nil without one.
+	ID *string `json:"id"`
+	// Type is the component type, or `Unknown` for an unrecognized service value.
+	Type string `json:"type"`
+	// RackID is the assigned rack's external ID, including retained deleted racks;
+	// nil without an assignment or when its external identity cannot be read.
+	RackID *string `json:"rackId"`
+	// Actual contains live inventory and any member or collection read failures.
+	Actual APIFirmwareObservation `json:"actual"`
+	// Desired describes independently collected effective firmware expectations.
+	Desired APIExpectedFirmware `json:"desired"`
+	// Operations separates recorded Core actions from outstanding Flow tasks.
+	Operations APIFirmwareOperations `json:"operations"`
+}
+
+// FromProto replaces every section. Nil input leaves public IDs nil, sets Type
+// to `Unknown`, and reports `Unsupported` for each section.
+func (d *APITrayFirmwareState) FromProto(p *flowv1.TrayFirmwareDetails) {
+	*d = APITrayFirmwareState{
+		Type: enumOr(ProtoToAPIComponentTypeName, p.GetComponentType(), "Unknown"),
+	}
+	if p != nil {
+		d.ID, d.RackID = p.ComponentId, p.RackExternalId
+	}
+	d.Actual.FromProto(p.GetActual())
+	d.Desired.FromProto(p.GetDesired())
+	d.Operations.FromProto(p.GetOperations())
+}
+
 // APIFirmwareSource identifies a firmware reader or the effective host configuration.
 type APIFirmwareSource string
 
@@ -345,6 +377,8 @@ type APIFirmwareOperations struct {
 	// empty when TasksError is set.
 	Tasks []APIFirmwareTask `json:"tasks"`
 	// TasksError explains an unavailable task list, not task execution failure.
+	// `LimitExceeded` applies to the rack task count before tray filtering, or to
+	// the encoded Flow response after optional references and identities are removed.
 	TasksError *APIFirmwareReadError `json:"tasksError"`
 }
 
@@ -625,6 +659,9 @@ func (d *APIFirmwareRequest) FromProto(p *corev1.ComponentFirmwareRequest) {
 
 // FromProto preserves the recorded target kind and unknown leaf metadata. Typed
 // host references are authoritative; legacy component strings are not parsed.
+// Keep the display filter until every supported Core/Flow deployment withholds
+// unsafe object IDs. Older responses may contain artifact locations; only the ID
+// is withheld, preserving the action and its target kind.
 func (d *APIFirmwareActionTarget) FromProto(p *corev1.ComponentFirmwareWorkTarget) {
 	*d = APIFirmwareActionTarget{}
 	switch target := p.GetTarget().(type) {
@@ -633,13 +670,16 @@ func (d *APIFirmwareActionTarget) FromProto(p *corev1.ComponentFirmwareWorkTarge
 		d.Host.FromProto(target.Host)
 	case *corev1.ComponentFirmwareWorkTarget_FirmwareObject:
 		d.FirmwareObject = &APIFirmwareObjectTarget{}
-		if target.FirmwareObject != nil {
+		if target.FirmwareObject != nil && cutil.IsDisplayableFirmwareObjectID(target.FirmwareObject.GetObjectId()) {
 			d.FirmwareObject.ObjectID = target.FirmwareObject.ObjectId
 		}
 	case *corev1.ComponentFirmwareWorkTarget_Nvos:
 		d.NVOS = &APIFirmwareNVOSTarget{}
 		if target.Nvos != nil {
-			d.NVOS.ObjectID, d.NVOS.Version = target.Nvos.ObjectId, target.Nvos.Version
+			d.NVOS.Version = target.Nvos.Version
+			if cutil.IsDisplayableFirmwareObjectID(target.Nvos.GetObjectId()) {
+				d.NVOS.ObjectID = target.Nvos.ObjectId
+			}
 		}
 	}
 }
@@ -733,7 +773,7 @@ type APIFirmwareTask struct {
 	// Operation is the requested operation, or `Unknown` for an unrecognized value.
 	Operation APIFirmwareTaskOperation `json:"operation"`
 	// Targets is the complete recorded selection, or nil when TargetsError is set.
-	Targets []APIFirmwareTaskTargetGroup `json:"targets"`
+	Targets []APITaskTargetGroup `json:"targets"`
 	// TargetsError explains unavailable identities without hiding the task metadata.
 	TargetsError *APIFirmwareReadError `json:"targetsError"`
 	// Status uses the public task status; `Waiting` and `Pending` both report `Pending`.
@@ -760,15 +800,6 @@ type APIFirmwareTask struct {
 	EndTime *int64 `json:"endTime"`
 	// WaitingContext describes scheduling for `Waiting` tasks; nil for other statuses.
 	WaitingContext *APIFirmwareTaskWaitingContext `json:"waitingContext"`
-}
-
-// APIFirmwareTaskTargetGroup identifies recorded targets using retained external
-// inventory, including soft-deleted members, without requiring current membership.
-type APIFirmwareTaskTargetGroup struct {
-	// Type is the recorded component type.
-	Type string `json:"type"`
-	// ComponentIDs preserves recorded selection order within the type.
-	ComponentIDs []string `json:"componentIds"`
 }
 
 // APIFirmwareRequestedTargets distinguishes shared input from explicit type
@@ -856,11 +887,7 @@ func (d *APIFirmwareTask) FromProto(p *flowv1.FirmwareTaskDetails) {
 	if !complete {
 		return
 	}
-	targets := make([]APIFirmwareTaskTargetGroup, 0, len(groups))
-	for _, group := range groups {
-		targets = append(targets, APIFirmwareTaskTargetGroup(group))
-	}
-	d.RackID, d.Targets, d.TargetsError = &external.RackId, targets, nil
+	d.RackID, d.Targets, d.TargetsError = &external.RackId, groups, nil
 }
 
 // FromProto replaces metadata without inferring type sections from task membership.

@@ -61,6 +61,49 @@ type APITask struct {
 	Report   *APITaskReportV1 `json:"report,omitempty"`
 }
 
+// APITaskTargetGroup preserves recorded component types and selection order,
+// using external IDs from retained inventory, including soft-deleted rows.
+type APITaskTargetGroup struct {
+	// Type is the recorded component type.
+	Type string `json:"type"`
+	// ComponentIDs lists external IDs in recorded selection order, not sorted by public ID.
+	ComponentIDs []string `json:"componentIds"`
+}
+
+// taskTargetGroupsFromProto matches external identities against the complete
+// recorded selection in service order. Failure returns no partial groups, so a
+// task cannot appear to target fewer components or fall back to internal UUIDs.
+func taskTargetGroupsFromProto(recorded *flowv1.ComponentsByType, external []*flowv1.ExternalRef) ([]APITaskTargetGroup, bool) {
+	groups := []APITaskTargetGroup{}
+	nextTarget := 0
+	for _, group := range recorded.GetGroups() {
+		if len(group.GetComponentIds()) == 0 {
+			continue
+		}
+		componentType, known := ProtoToAPIRackComponentTypeName[group.GetType()]
+		if !known || group.GetType() == flowv1.ComponentType_COMPONENT_TYPE_UNKNOWN {
+			return nil, false
+		}
+		entry := APITaskTargetGroup{Type: componentType, ComponentIDs: []string{}}
+		for range group.GetComponentIds() {
+			if nextTarget >= len(external) {
+				return nil, false
+			}
+			target := external[nextTarget]
+			if target.GetType() != group.GetType() || target.GetId() == "" {
+				return nil, false
+			}
+			entry.ComponentIDs = append(entry.ComponentIDs, target.GetId())
+			nextTarget++
+		}
+		groups = append(groups, entry)
+	}
+	if nextTarget != len(external) {
+		return nil, false
+	}
+	return groups, true
+}
+
 // APITaskReportV1Status enumerates per-stage and per-step execution
 // states surfaced in a v1 task report. Values are lowercase to match
 // Flow's wire format.

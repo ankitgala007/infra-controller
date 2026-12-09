@@ -594,6 +594,48 @@ func TestFlowServerImpl_ReadCoreFirmwareDetails(t *testing.T) {
 	}
 }
 
+// TestCoreFirmwareDetailsSections_WithholdsArtifactLocations protects the shared
+// tray/rack projection before Temporal records its response. Filtering must not
+// erase work metadata or mutate the Core reader's original evidence.
+func TestCoreFirmwareDetailsSections_WithholdsArtifactLocations(t *testing.T) {
+	f := newFirmwareDetailsFixture()
+	f.entry.Actions.Stored.Current = append(f.entry.Actions.Stored.Current, &corev1.ComponentCurrentFirmwareWork{
+		Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{
+			FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: proto.String("https://user:private-artifact-data@artifact/image")},
+		}},
+	})
+	f.entry.Actions.Stored.OutstandingRequests = []*corev1.ComponentFirmwareRequest{
+		// NVOS keeps its version even when its object ID contains private input.
+		{Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_Nvos{
+			Nvos: &corev1.ComponentNvosFirmwareTarget{ObjectId: proto.String("//artifact/private-artifact-data"), Version: proto.String("24.10")},
+		}}},
+		// Safe opaque IDs are retained byte-for-byte, including whitespace.
+		{Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{
+			FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: proto.String(" vendor-%2F-image ")},
+		}}},
+		// The action path must use the stricter ID policy, not the version predicate.
+		{Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_Nvos{
+			Nvos: &corev1.ComponentNvosFirmwareTarget{ObjectId: proto.String(`"\ud800"`), Version: proto.String("24.10")},
+		}}},
+	}
+	original := proto.Clone(f.entry).(*corev1.ComponentFirmwareDetails)
+	want := proto.Clone(f.entry.Actions).(*corev1.ComponentFirmwareActions)
+	want.Stored.Current[1].Target.GetFirmwareObject().ObjectId = nil
+	want.Stored.OutstandingRequests[0].Target.GetNvos().ObjectId = nil
+	want.Stored.OutstandingRequests[2].Target.GetNvos().ObjectId = nil
+
+	actual, desired, actions := coreFirmwareDetailsSections(f.entry)
+	response := &pb.GetTrayFirmwareDetailsResponse{Details: &pb.TrayFirmwareDetails{
+		Actual: actual, Desired: desired, Operations: &pb.FirmwareOperations{Actions: actions},
+	}}
+	encoded, err := protojson.Marshal(response)
+
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "private-artifact-data")
+	require.True(t, proto.Equal(want, actions.GetValue()), "only the unsafe IDs may change")
+	require.True(t, proto.Equal(original, f.entry), "source evidence remains owned by the reader")
+}
+
 // TestBoundFirmwareDetailsResponse protects optional-first degradation and the
 // actual proxy JSON allowance; complete comparisons prevent losing other evidence.
 func TestBoundFirmwareDetailsResponse(t *testing.T) {

@@ -1393,9 +1393,8 @@ fn work_target(work: FirmwareWork) -> rpc::ComponentFirmwareWorkTarget {
 /// or `None` to withhold only the ID. Callers retain the action and its other
 /// metadata; the saved ID used to execute updates is unchanged.
 ///
-/// Inspection trims and unquotes once, following Flow's
-/// `isDisplayableFirmwareValue` policy. Unlike Go's JSON decoder, `serde_json`
-/// rejects unpaired UTF-16 escapes; those malformed quoted IDs stay withheld.
+/// Inspection trims and unquotes once, following `IsDisplayableFirmwareObjectID`
+/// in `rest-api/common/pkg/util/firmware.go`. Malformed quoted UTF-16 stays withheld.
 fn displayable_firmware_object_id(object_id: String) -> Option<String> {
     if object_id.is_empty() {
         return None;

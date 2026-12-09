@@ -5,6 +5,10 @@ package model
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -732,7 +736,7 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 				assert.Equal(t, "bbbbbbbb-2222-4222-8222-222222222222", got.ID)
 				assert.Equal(t, APIFirmwareTaskOperation("Downgrade"), got.Operation)
 				assert.Equal(t, "Pending", got.Status)
-				assert.Equal(t, []APIFirmwareTaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"compute-z", "compute-a"}}, {Type: "PowerShelf", ComponentIDs: []string{"shelf-public"}}}, got.Targets)
+				assert.Equal(t, []APITaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"compute-z", "compute-a"}}, {Type: "PowerShelf", ComponentIDs: []string{"shelf-public"}}}, got.Targets)
 				assert.Equal(t, &APIFirmwareRequestedTargets{ByType: []APIFirmwareTargetForType{{Type: "Compute", Target: APIFirmwareTargetMetadata{Kind: "Version", Value: cutil.GetPtr("24.10-vendor")}}, {Type: "NVSwitch", Target: APIFirmwareTargetMetadata{Kind: "Manifest", Value: cutil.GetPtr("manifest-24.10")}}}}, got.RequestedTargets)
 				assert.Equal(t, []string{"BMC", "BIOS"}, got.SubTargets)
 				assert.True(t, got.OverrideReadinessCheck)
@@ -759,6 +763,23 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 				assert.Nil(t, got.RackID)
 				assert.Equal(t, cutil.GetPtr[APIFirmwareReadError]("InvalidResponse"), got.TargetsError)
 				assert.NotNil(t, got.RequestedTargets)
+			},
+		},
+		{
+			// Losing target inventory must not hide a Waiting task's scheduling context.
+			name: "waiting task retains context when targets are not linked",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.ExternalTargets = &flowv1.FirmwareTaskExternalTargets{Error: flowv1.FirmwareDetailsReadError_FIRMWARE_DETAILS_READ_ERROR_NOT_LINKED.Enum()}
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Equal(t, "Pending", got.Status)
+				assert.Nil(t, got.RackID)
+				assert.Nil(t, got.Targets)
+				assert.Equal(t, cutil.GetPtr[APIFirmwareReadError]("NotLinked"), got.TargetsError)
+				require.NotNil(t, got.WaitingContext)
+				assert.Nil(t, got.WaitingContext.Error)
+				assert.Equal(t, []APITaskSummary{{ID: "aaaaaaaa-1111-4111-8111-111111111111", Type: "PowerControl", Status: "Running"}}, got.WaitingContext.ActiveConflicts)
+				assert.Equal(t, []APITaskSummary{{ID: "cccccccc-3333-4333-8333-333333333333", Type: "BringUp", Status: "Pending"}}, got.WaitingContext.EarlierWaiting)
 			},
 		},
 		{
@@ -797,7 +818,7 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 				p.OverrideReadinessCheck, p.OverrideVersionCheck = false, true
 			},
 			check: func(t *testing.T, got APIFirmwareTask) {
-				assert.Equal(t, []APIFirmwareTaskTargetGroup{}, got.Targets)
+				assert.Equal(t, []APITaskTargetGroup{}, got.Targets)
 				assert.Equal(t, cutil.GetPtr("rack-public"), got.RackID)
 				assert.Nil(t, got.TargetsError)
 				assert.Equal(t, APIFirmwareTaskOperation("Rollback"), got.Operation)
@@ -855,7 +876,7 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(input)
 			}
-			got := APIFirmwareTask{WaitingContext: &APIFirmwareTaskWaitingContext{}, Targets: []APIFirmwareTaskTargetGroup{{Type: "stale"}}}
+			got := APIFirmwareTask{WaitingContext: &APIFirmwareTaskWaitingContext{}, Targets: []APITaskTargetGroup{{Type: "stale"}}}
 
 			got.FromProto(input)
 
@@ -952,8 +973,8 @@ func TestAPIFirmwareRequestedTargets_FromProto(t *testing.T) {
 	}
 }
 
-// TestFirmwareOperations_UnmarshalJSON protects required nullable fields and bare
-// arrays, so omitted support cannot silently decode as a successful empty response.
+// TestFirmwareOperations_UnmarshalJSON protects required nullable fields, bare
+// arrays, and unambiguous variants so malformed responses cannot look valid.
 func TestFirmwareOperations_UnmarshalJSON(t *testing.T) {
 	schema := testComponentSchema(t, "FirmwareOperations")
 	cases := []struct{ name, payload, errorText string }{
@@ -991,12 +1012,9 @@ func TestFirmwareOperations_UnmarshalJSON(t *testing.T) {
 			}
 		})
 	}
-}
 
-// TestFirmwareOperations_VariantSchemas prevents ambiguous action and target
-// objects while preserving required nullable keys and an explicit empty byType.
-func TestFirmwareOperations_VariantSchemas(t *testing.T) {
-	cases := []struct {
+	// Variants must select one kind while retaining nullable keys and an empty byType.
+	variantCases := []struct {
 		name, empty, firstKey, firstValue, secondKey, secondValue string
 	}{
 		// Each work record identifies one category; two independent records use two array entries.
@@ -1006,7 +1024,7 @@ func TestFirmwareOperations_VariantSchemas(t *testing.T) {
 		// An empty type-specific collection counts as a selected form, distinct from shared input.
 		{"FirmwareRequestedTargets", `{"shared":null,"byType":null}`, "shared", `{"kind":"ConfiguredDefault","value":null}`, "byType", `[]`},
 	}
-	for _, tc := range cases {
+	for _, tc := range variantCases {
 		t.Run(tc.name, func(t *testing.T) {
 			schema := testComponentSchema(t, tc.name)
 			var object map[string]any
@@ -1024,4 +1042,153 @@ func TestFirmwareOperations_VariantSchemas(t *testing.T) {
 			require.NoError(t, schema.Validate(object), "second payload is independently valid")
 		})
 	}
+}
+
+// TestAPITrayFirmwareState_FromProto checks composition and public identities;
+// the section tests above own inventory, action, and task conversion cases.
+func TestAPITrayFirmwareState_FromProto(t *testing.T) {
+	schema := testComponentSchema(t, "TrayFirmwareState")
+	for _, tc := range []struct {
+		name             string
+		input            *flowv1.TrayFirmwareDetails
+		wantID, wantRack *string
+		wantType         string
+	}{
+		// An unmanaged member has no public ID; its internal rack UUID is not a fallback.
+		{name: "unmanaged inventory", input: &flowv1.TrayFirmwareDetails{ComponentType: flowv1.ComponentType_COMPONENT_TYPE_NVSWITCH, RackId: &flowv1.UUID{Id: "11111111-2222-4333-8444-555555555555"}}, wantType: "NVSwitch"},
+		// A retained external rack identity remains available independently of Core.
+		{name: "managed inventory", input: &flowv1.TrayFirmwareDetails{ComponentId: cutil.GetPtr("shelf-01"), ComponentType: flowv1.ComponentType_COMPONENT_TYPE_POWERSHELF, RackExternalId: cutil.GetPtr("rack-01")}, wantID: cutil.GetPtr("shelf-01"), wantRack: cutil.GetPtr("rack-01"), wantType: "PowerShelf"},
+		// Reusing a receiver must not retain identities or invent successful reads.
+		{name: "absent", wantType: "Unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := APITrayFirmwareState{ID: cutil.GetPtr("stale"), RackID: cutil.GetPtr("stale")}
+
+			got.FromProto(tc.input)
+
+			assert.Equal(t, tc.wantID, got.ID)
+			assert.Equal(t, tc.wantRack, got.RackID)
+			assert.Equal(t, tc.wantType, got.Type)
+			assert.Equal(t, cutil.GetPtr[APIFirmwareReadError]("Unsupported"), got.Actual.Error)
+			assert.Equal(t, cutil.GetPtr[APIFirmwareReadError]("Unsupported"), got.Desired.Error)
+			assert.Equal(t, cutil.GetPtr[APIFirmwareReadError]("Unsupported"), got.Operations.TasksError)
+			require.NotNil(t, got.Operations.ActionsError)
+			assert.Equal(t, cutil.GetPtr[APIFirmwareReadError]("Unsupported"), got.Operations.ActionsError.Read)
+			encoded := assertFirmwareSchemaAndSDK[standard.TrayFirmwareState](t, schema, got)
+			assert.NotContains(t, string(encoded), "11111111-2222-4333-8444-555555555555")
+		})
+	}
+}
+
+// TestAPIFirmwareActionTarget_FromProto protects the REST compatibility filter
+// for older Core responses without discarding target kinds or NVOS versions.
+func TestAPIFirmwareActionTarget_FromProto(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input *corev1.ComponentFirmwareWorkTarget
+		want  APIFirmwareActionTarget
+	}{
+		{
+			// The generic object branch must withhold locations independently of NVOS.
+			name:  "object artifact location",
+			input: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: cutil.GetPtr("https://user:secret@artifact/image")}}},
+			want:  APIFirmwareActionTarget{FirmwareObject: &APIFirmwareObjectTarget{}},
+		},
+		{
+			// NVOS object IDs use the same filter as generic firmware objects, but
+			// omitting an unsafe ID must not erase the separately recorded version.
+			name:  "NVOS artifact location",
+			input: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_Nvos{Nvos: &corev1.ComponentNvosFirmwareTarget{ObjectId: cutil.GetPtr("https://user:secret@artifact/image"), Version: cutil.GetPtr("24.10")}}},
+			want:  APIFirmwareActionTarget{NVOS: &APIFirmwareNVOSTarget{Version: cutil.GetPtr("24.10")}},
+		},
+		{
+			// Opaque IDs retain their bytes; percent-encoded text is not URL decoded.
+			name:  "opaque object identity",
+			input: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: cutil.GetPtr(" vendor-%2F-image ")}}},
+			want:  APIFirmwareActionTarget{FirmwareObject: &APIFirmwareObjectTarget{ObjectID: cutil.GetPtr(" vendor-%2F-image ")}},
+		},
+		{
+			// Legacy replies must use the strict ID policy rather than the version predicate.
+			name:  "malformed quoted object identity",
+			input: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: cutil.GetPtr(`"\ud800"`)}}},
+			want:  APIFirmwareActionTarget{FirmwareObject: &APIFirmwareObjectTarget{}},
+		},
+		{
+			// An explicit target without metadata remains distinct from no target.
+			name:  "absent object ID",
+			input: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{FirmwareObject: &corev1.ComponentFirmwareObjectTarget{}}},
+			want:  APIFirmwareActionTarget{FirmwareObject: &APIFirmwareObjectTarget{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got APIFirmwareActionTarget
+
+			got.FromProto(tc.input)
+
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestTrayFirmwareState_UnmarshalJSON distinguishes an unknown identity
+// from an unsupported field in both the published schema and generated client.
+func TestTrayFirmwareState_UnmarshalJSON(t *testing.T) {
+	var state APITrayFirmwareState
+	state.FromProto(nil)
+	encoded := assertFirmwareSchemaAndSDK[standard.TrayFirmwareState](t, testComponentSchema(t, "TrayFirmwareState"), state)
+	for _, field := range []string{
+		"id",     // Unmanaged trays still advertise the nullable component identity.
+		"rackId", // Missing rack membership must not erase the field's support.
+	} {
+		t.Run(field, func(t *testing.T) {
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &payload))
+			delete(payload, field)
+			missing, err := json.Marshal(payload)
+			require.NoError(t, err)
+
+			var decoded standard.TrayFirmwareState
+			assert.ErrorContains(t, json.Unmarshal(missing, &decoded), "required property "+field)
+			assert.Error(t, testComponentSchema(t, "TrayFirmwareState").Validate(payload))
+		})
+	}
+}
+
+// TestTrayAPIService_GetTrayFirmwareState verifies the generated request and
+// response together, including an unavailable identity and successful empty work.
+// It lives with the API model tests so routine API CI also exercises SDK transport.
+func TestTrayAPIService_GetTrayFirmwareState(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/v2/org/test-org/nico/tray/unit%2Flabel/firmware", r.URL.Path)
+		assert.Equal(t, "siteId=550e8400-e29b-41d4-a716-446655440000", r.URL.RawQuery)
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.Empty(t, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, err = io.WriteString(w, `{"id":null,"type":"NVSwitch","rackId":"rack-01","actual":{"source":null,"observed":null,"entries":[],"error":"NotLinked"},"desired":{"source":null,"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":null}}`)
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+	cfg := standard.NewConfiguration()
+	cfg.Servers = standard.ServerConfigurations{{URL: server.URL}}
+
+	got, response, err := standard.NewAPIClient(cfg).TrayAPI.GetTrayFirmwareState(t.Context(), "test-org", "unit%2Flabel").SiteId("550e8400-e29b-41d4-a716-446655440000").Execute()
+
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	assert.Equal(t, http.StatusOK, response.StatusCode)
+	assert.EqualValues(t, 1, calls.Load())
+	require.NotNil(t, got)
+	assert.Nil(t, got.Id.Get())
+	assert.True(t, got.Id.IsSet(), "unavailable identity must be explicitly null")
+	assert.Equal(t, "rack-01", got.GetRackId())
+	assert.NotNil(t, got.Actual.Entries)
+	assert.Empty(t, got.Actual.Entries)
+	assert.NotNil(t, got.Operations.Actions)
+	assert.Empty(t, got.Operations.Actions)
+	assert.NotNil(t, got.Operations.Tasks)
+	assert.Empty(t, got.Operations.Tasks)
 }
