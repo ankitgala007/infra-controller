@@ -87,7 +87,7 @@ func TestCommandRejectsEmptyAuthorizationMode(t *testing.T) {
 	require.Empty(t, parsed.Mode, "an empty variable must reach the config empty, not as the flag default")
 
 	_, err := siteRouteIdentity(parsed)
-	assert.ErrorContains(t, err, "not a synonym for DISABLED")
+	assert.ErrorContains(t, err, "authorization mode must be")
 }
 
 // TestNewCommandAcceptsSentryDSN checks that existing invocations with the

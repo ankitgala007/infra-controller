@@ -136,3 +136,17 @@ config:
 # replaces it. Write that value as a quoted string, for example "1500MiB", or
 # "off" for no limit.
 extraEnv: {}
+
+# A client-only identity presented to Site Manager, which authorizes its
+# callers by the SPIFFE workload URI in their client certificate. The Secret
+# also carries the ca.crt of the issuer that signs Site Manager's listener, so
+# the same mount both identifies this service and verifies that endpoint.
+clientCertificate:
+  enabled: true
+  # -- Empty uses global.certificate.issuerRef for the chart.
+  issuerRef: {}
+  secretName: nico-rest-workflow-client-tls
+  duration: 2160h
+  renewBefore: 360h
+  # -- Empty derives spiffe://<global.spiffe.trustDomain>/<namespace>/sa/<chart name>.
+  spiffeID: ""

@@ -27,6 +27,7 @@ import (
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/internal/config"
 
@@ -147,6 +148,15 @@ func run(ctx context.Context) error {
 			log.Error().Err(err).Msg("failed to shut down tracing")
 		}
 	}()
+
+	// Site Manager authorizes its callers by the SPIFFE identity in their
+	// client certificate, so the identity is configured before anything calls
+	// it.
+	releaseSiteManager, err := csm.ConfigureClient(cfg.GetSiteManagerClientOptions())
+	if err != nil {
+		return fmt.Errorf("failed to configure the Site Manager client: %w", err)
+	}
+	defer releaseSiteManager()
 
 	dbConfig := cfg.GetDBConfig()
 

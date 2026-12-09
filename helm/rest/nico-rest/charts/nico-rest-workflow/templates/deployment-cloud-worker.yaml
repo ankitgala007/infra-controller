@@ -76,6 +76,7 @@ spec:
             - name: temporal-tls-certs
               mountPath: /var/secrets/temporal/certs
               readOnly: true
+            {{- include "nico-rest-workflow.siteManagerClientVolumeMount" . | nindent 12 }}
             {{- include "nico-rest-workflow.dbCredsVolumeMount" . | nindent 12 }}
             - name: tmp
               mountPath: /tmp
@@ -120,4 +121,5 @@ spec:
         - name: temporal-tls-certs
           secret:
             secretName: {{ .Values.secrets.temporalClientCerts }}
+        {{- include "nico-rest-workflow.siteManagerClientVolume" . | nindent 8 }}
         {{- include "nico-rest-workflow.dbCredsVolume" . | nindent 8 }}

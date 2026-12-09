@@ -16,6 +16,13 @@ set -euo pipefail
 CONFIGMAP="nico-rest-site-agent-config"
 POD="nico-rest-site-agent-0"
 
+# Client identity for Site Manager's Site routes, issued by
+# nico-rest-site-manager.operatorCertificate.
+# Use SITE_MANAGER_CLIENT_NS to override the secret name space (defaults
+# to Site Agent's ns)
+SITE_MANAGER_CLIENT_SECRET="${SITE_MANAGER_CLIENT_SECRET:-site-manager-operator-tls}"
+client_auth=()
+
 usage="Usage: $0 [--dry-run] [--yes]"
 dry_run=false
 assume_yes=false
@@ -35,7 +42,8 @@ json_field() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.
 registration() { k get secret "${registration_secret}" -o jsonpath="{.data.$1}" | base64 -d; }
 cert() { k get secret "${temporal_secret}" -o jsonpath='{.data.certificate}'; }
 site_manager() {
-    curl -sSf --cacert "${tmp}/ca.crt" --connect-to "${sm_hostport}:127.0.0.1:${local_port}" \
+    curl -sSf --cacert "${tmp}/ca.crt" ${client_auth[@]+"${client_auth[@]}"} \
+        --connect-to "${sm_hostport}:127.0.0.1:${local_port}" \
         "https://${sm_hostport}/v1/site$1" "${@:2}"
 }
 expiry() { base64 -d <<<"$1" | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || echo unknown; }
@@ -93,6 +101,22 @@ sm_hostport="${sm_hostport%%/*}"
 tmp="$(mktemp -d)"
 trap 'kill "${pf_pid:-}" 2>/dev/null || true; rm -rf "${tmp}"' EXIT
 registration cacert >"${tmp}/ca.crt"
+
+# The Site routes authenticate the caller via mTLS
+client_ns="${SITE_MANAGER_CLIENT_NS:-${REST_NS}}"
+if kubectl -n "${client_ns}" get secret "${SITE_MANAGER_CLIENT_SECRET}" >/dev/null 2>&1; then
+    kubectl -n "${client_ns}" get secret "${SITE_MANAGER_CLIENT_SECRET}" \
+        -o jsonpath='{.data.tls\.crt}' | base64 -d >"${tmp}/client.crt"
+    kubectl -n "${client_ns}" get secret "${SITE_MANAGER_CLIENT_SECRET}" \
+        -o jsonpath='{.data.tls\.key}' | base64 -d >"${tmp}/client.key"
+    chmod 600 "${tmp}/client.key"
+    client_auth=(--cert "${tmp}/client.crt" --key "${tmp}/client.key")
+    log "Presenting the operator identity from ${client_ns}/${SITE_MANAGER_CLIENT_SECRET}"
+else
+    log "WARNING: no Secret ${SITE_MANAGER_CLIENT_SECRET} in ${client_ns}, calling Site Manager"
+    log "         unauthenticated, which the default ENFORCE mode rejects. Issue one with"
+    log "         --set nico-rest-site-manager.operatorCertificate.enabled=true"
+fi
 kubectl -n "${REST_NS}" port-forward "svc/${sm_hostport%%[.:]*}" ":${sm_hostport##*:}" \
     >"${tmp}/port-forward.log" 2>&1 &
 pf_pid=$!

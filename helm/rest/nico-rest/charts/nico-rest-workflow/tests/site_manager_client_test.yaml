@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: workflow identity for Site Manager
+templates:
+  - client-certificate.yaml
+  - configmap.yaml
+  - deployment-cloud-worker.yaml
+  - deployment-site-worker.yaml
+release:
+  namespace: nico-rest
+tests:
+  - it: issues a client-only SPIFFE certificate
+    template: client-certificate.yaml
+    asserts:
+      - equal:
+          path: spec.secretName
+          value: nico-rest-workflow-client-tls
+      - equal:
+          path: spec.usages
+          value: [client auth]
+      - equal:
+          path: spec.uris
+          value: [spiffe://nico.local/nico-rest/sa/nico-rest-workflow]
+      - equal:
+          path: spec.issuerRef
+          value: {name: nico-rest-ca-issuer, kind: ClusterIssuer, group: cert-manager.io}
+
+  - it: derives the identity from the shared trust domain
+    template: client-certificate.yaml
+    set:
+      global.spiffe.trustDomain: example.test
+    asserts:
+      - equal:
+          path: spec.uris
+          value: [spiffe://example.test/nico-rest/sa/nico-rest-workflow]
+
+  - it: takes an explicit identity verbatim
+    template: client-certificate.yaml
+    set:
+      clientCertificate.spiffeID: spiffe://nico.local/nico-rest/sa/other
+    asserts:
+      - equal:
+          path: spec.uris
+          value: [spiffe://nico.local/nico-rest/sa/other]
+
+  - it: points the client at the mounted identity
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'siteManager:\n  svcEndpoint: [^\n]+\n  tls:\n    caPath: /var/secrets/site-manager/ca.crt\n    certPath: /var/secrets/site-manager/tls.crt\n    keyPath: /var/secrets/site-manager/tls.key'
+
+  # Only the cloud worker calls Site Manager, but one binary serves both and
+  # configures the client either way, so both have to carry the identity.
+  - it: projects the identity into both workers
+    templates:
+      - deployment-cloud-worker.yaml
+      - deployment-site-worker.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-client
+            mountPath: /var/secrets/site-manager
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+            secret:
+              secretName: nico-rest-workflow-client-tls
+
+  - it: configures no client TLS when no certificate is issued
+    set:
+      clientCertificate.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: client-certificate.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '/var/secrets/site-manager'
+        template: configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+            secret:
+              secretName: nico-rest-workflow-client-tls
+        template: deployment-cloud-worker.yaml
+
+  - it: keeps the database password path alongside the client TLS paths
+    set:
+      secrets.dbCreds: db-creds
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'passwordPath: /var/secrets/db/password'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  password:'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n    caPath: /var/secrets/site-manager/ca.crt'

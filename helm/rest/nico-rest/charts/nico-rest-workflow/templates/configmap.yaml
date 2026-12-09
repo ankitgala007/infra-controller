@@ -10,11 +10,15 @@ metadata:
     {{- include "nico-rest-workflow.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- if .Values.secrets.dbCreds }}
     {{- $config := deepCopy .Values.config -}}
+    {{- if .Values.secrets.dbCreds -}}
     {{- $_ := set $config.db "passwordPath" "/var/secrets/db/password" -}}
     {{- $_ := unset $config.db "password" -}}
+    {{- end -}}
+    {{- if .Values.clientCertificate.enabled -}}
+    {{- $_ := set $config.siteManager "tls" (dict
+      "caPath" "/var/secrets/site-manager/ca.crt"
+      "certPath" "/var/secrets/site-manager/tls.crt"
+      "keyPath" "/var/secrets/site-manager/tls.key") -}}
+    {{- end -}}
     {{- $config | toYaml | nindent 4 }}
-    {{- else }}
-    {{- .Values.config | toYaml | nindent 4 }}
-    {{- end }}

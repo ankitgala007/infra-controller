@@ -82,6 +82,11 @@ spec:
             - name: temporal-tls-certs
               mountPath: /var/secrets/temporal/certs
               readOnly: true
+            {{- if .Values.clientCertificate.enabled }}
+            - name: site-manager-client
+              mountPath: /var/secrets/site-manager
+              readOnly: true
+            {{- end }}
             {{- if .Values.secrets.dbCreds }}
             - name: db-creds
               mountPath: /var/secrets/db
@@ -139,6 +144,13 @@ spec:
         - name: temporal-tls-certs
           secret:
             secretName: {{ .Values.secrets.temporalClientCerts }}
+        {{- if .Values.clientCertificate.enabled }}
+        # This service's identity for Site Manager, plus the ca.crt of the
+        # issuer that signed it, which also signs Site Manager's listener.
+        - name: site-manager-client
+          secret:
+            secretName: {{ .Values.clientCertificate.secretName }}
+        {{- end }}
         {{- if .Values.secrets.dbCreds }}
         - name: db-creds
           secret:

@@ -21,6 +21,37 @@ app.kubernetes.io/name: nico-rest-workflow
 {{ .Values.global.image.repository }}/{{ .Values.image.name }}:{{ .Values.global.image.tag }}
 {{- end }}
 
+{{/*
+The SPIFFE identity this service presents to Site Manager, which authorizes its
+callers by the workload URI in their client certificate. Derived from the
+shared trust domain so it matches the allowlist the parent chart builds.
+*/}}
+{{- define "nico-rest-workflow.clientIdentity" -}}
+{{- default (printf "spiffe://%s/%s/sa/%s" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) (include "nico-rest-workflow.namespace" .) (include "nico-rest-workflow.name" .)) .Values.clientCertificate.spiffeID -}}
+{{- end -}}
+
+{{/*
+Both workers run the same binary and configure the same Site Manager client,
+so the identity is projected into each of them.
+*/}}
+{{- define "nico-rest-workflow.siteManagerClientVolumeMount" -}}
+{{- if .Values.clientCertificate.enabled -}}
+- name: site-manager-client
+  mountPath: /var/secrets/site-manager
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "nico-rest-workflow.siteManagerClientVolume" -}}
+{{- if .Values.clientCertificate.enabled -}}
+# This service's identity for Site Manager, plus the ca.crt of the issuer that
+# signed it, which also signs Site Manager's listener.
+- name: site-manager-client
+  secret:
+    secretName: {{ .Values.clientCertificate.secretName }}
+{{- end }}
+{{- end -}}
+
 {{- define "nico-rest-workflow.dbCredsVolumeMount" -}}
 {{- if .Values.secrets.dbCreds }}
 - name: db-creds
