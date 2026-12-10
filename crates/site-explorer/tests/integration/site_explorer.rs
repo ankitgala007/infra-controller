@@ -25,6 +25,7 @@ use std::time::Duration;
 use bmc_explorer::test_support::generate_managed_host_reports;
 use bmc_mock::HardwareType;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
+use carbide_instrument::testing::capture_logs_async;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
@@ -577,7 +578,18 @@ async fn test_suppression_skips_cached_switch_and_power_shelf_ingestion(
         power_shelves_created_per_run: 1,
         ..suppression_test_config(2)
     });
-    explorer.run_single_iteration().await?;
+    let (result, logs) = capture_logs_async(explorer.run_single_iteration()).await;
+    result?;
+    carbide_test_support::value_scenarios!(
+        run = |(message, address): (&str, IpAddr)| logs.iter().any(|log| {
+            log.message == message
+                && log.field("bmc_ip_address") == Some(address.to_string().as_str())
+        });
+        "the suppressed devices reach their ingestion guards" {
+            ("Skipping ingestion of suppressed switch", switch_ip) => true,
+            ("Skipping ingestion of suppressed power shelf", power_shelf_ip) => true,
+        }
+    );
 
     assert!(
         db::switch::find_by_bmc_mac_address(&env.pool, devices[0].mac)

@@ -163,11 +163,32 @@ async fn test_site_explorer_switch_discovery(
         assert_eq!(res.clone().unwrap().systems, report.report.systems);
     }
 
+    let address = switch_ip.parse()?;
     let mut txn = env.pool.txn_begin().await?;
-    db_explored_endpoints::set_preingestion_complete(switch_ip.parse().unwrap(), &mut txn).await?;
+    db_explored_endpoints::request_exploration_for_addresses(&[address], txn.as_mut()).await?;
     txn.commit().await?;
 
-    explorer.run_single_iteration().await.unwrap();
+    // Complete preingestion after this run has loaded its index. Identification
+    // must read the new state instead of postponing creation until the next run.
+    let blocker = explorer.endpoint_explorer().block_next_exploration();
+    let complete_during_probe = async {
+        blocker.wait_until_started().await;
+        let mut txn = env.pool.txn_begin().await?;
+        db_explored_endpoints::set_preingestion_complete(address, &mut txn).await?;
+        txn.commit().await?;
+        blocker.release();
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let iteration = async {
+        explorer.run_single_iteration().await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::try_join!(iteration, complete_during_probe)?;
+
+    let completed = db_explored_endpoints::find_by_ips(&env.pool, vec![address]).await?;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].preingestion_state, PreingestionState::Complete);
+    assert_eq!(completed[0].report_version.version_nr(), 2);
 
     assert_eq!(
         test_meter

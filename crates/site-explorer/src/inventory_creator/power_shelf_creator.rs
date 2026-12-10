@@ -42,9 +42,16 @@ impl PowerShelfCreator {
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
     ) -> SiteExplorerResult<Vec<(ExploredEndpoint, EndpointExplorationReport)>> {
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
-                .await?;
+        let addresses = expected_endpoint_index
+            .expected_power_shelf_addresses()
+            .collect::<Vec<_>>();
+        // Probes and preingestion can finish after the index was built.
+        // Reuse its addresses, but fetch the current reports and states.
+        let explored_endpoints = db::explored_endpoints::find_preingestion_complete_by_ips(
+            &self.database_connection,
+            &addresses,
+        )
+        .await?;
 
         let mut explored_power_shelves = Vec::new();
         for ep in explored_endpoints.into_iter() {

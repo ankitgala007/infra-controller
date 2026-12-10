@@ -760,6 +760,7 @@ async fn test_site_explorer_power_shelf_disabled(
                 ..Default::default()
             }],
             chassis: vec![Chassis {
+                id: "powershelf".to_string(),
                 model: Some("PowerShelf-2000".to_string()),
                 ..Default::default()
             }],
@@ -776,7 +777,16 @@ async fn test_site_explorer_power_shelf_disabled(
     );
     let test_meter = &env.test_harness.test_meter;
 
-    explorer.run_single_iteration().await.unwrap();
+    let (result, logs) = capture_logs_async(explorer.run_single_iteration()).await;
+    result?;
+    let skipped = logs
+        .iter()
+        .find(|log| {
+            log.message
+                .contains("create_power_shelves=false; skipping PowerShelf creation")
+        })
+        .expect("the disabled creation branch sees the completed power shelf report");
+    assert_eq!(skipped.field("power_shelf_count"), Some("1"));
 
     // Check that no power shelves were created
     assert_eq!(

@@ -240,8 +240,8 @@ impl InventoryCreator {
         } else if !explored_power_shelves.is_empty() {
             tracing::info!(
                 power_shelf_count = explored_power_shelves.len(),
-                "Identified power shelves during exploration but create_power_shelves=false; skipping PowerShelf creation. \
-                 Set [site_explorer] create_power_shelves=true and declare matching expected_power_shelves records to ingest them."
+                "Power shelf BMC reports match expected addresses, but create_power_shelves=false; skipping PowerShelf creation. \
+                 Set [site_explorer] create_power_shelves=true to enable eligible power shelf creation."
             );
         }
 
@@ -269,8 +269,8 @@ impl InventoryCreator {
         } else if !explored_switches.is_empty() {
             tracing::info!(
                 switch_count = explored_switches.len(),
-                "Identified switches during exploration but create_switches=false; skipping Switch creation. \
-                 Set [site_explorer] create_switches=true and declare matching expected_switches records to ingest them."
+                "Switch BMC reports match expected addresses, but create_switches=false; skipping Switch creation. \
+                 Set [site_explorer] create_switches=true to enable eligible switch creation."
             );
         }
 
