@@ -102,9 +102,17 @@ impl<'a> InterfacePreallocator<'a> {
     ) -> Result<Vec<PreallocationSuccess>, CarbideError> {
         let mut preallocations = Vec::new();
         for interface in fixed_address_declarations(machine) {
+            if machine.has_explicit_fixed_policy(&interface) {
+                db::expected_machine::validate_fixed_address_owner(&mut *txn, machine, &interface)
+                    .await?;
+            }
             preallocations.push(
-                self.update_expected_interface(&mut *txn, &interface)
-                    .await?,
+                self.update_expected_interface(
+                    &mut *txn,
+                    &interface,
+                    machine.has_explicit_fixed_policy(&interface),
+                )
+                .await?,
             );
         }
 
@@ -144,9 +152,10 @@ impl<'a> InterfacePreallocator<'a> {
         &self,
         txn: &mut sqlx::PgConnection,
         expected_interface: &ExpectedInterface,
+        explicit_fixed_policy: bool,
     ) -> Result<PreallocationSuccess, CarbideError> {
         self.record_error(
-            self.update_expected_interface_inner(txn, expected_interface)
+            self.update_expected_interface_inner(txn, expected_interface, explicit_fixed_policy)
                 .await,
         )
     }
@@ -155,6 +164,7 @@ impl<'a> InterfacePreallocator<'a> {
         &self,
         txn: &mut sqlx::PgConnection,
         expected_interface: &ExpectedInterface,
+        explicit_fixed_policy: bool,
     ) -> Result<PreallocationSuccess, CarbideError> {
         let mac_address = expected_interface
             .require_mac_address()
@@ -182,6 +192,7 @@ impl<'a> InterfacePreallocator<'a> {
                     segment_type_guard: expected_interface.segment_type_guard(),
                     require_managed_prefix: !expected_interface
                         .allows_static_assignments_fallback(),
+                    explicit_fixed_policy,
                 }),
             )
             .await?;
@@ -210,18 +221,19 @@ impl<'a> InterfacePreallocator<'a> {
         // Generalized ExpectedInterface declarations require a managed prefix
         // even when an addressed interface will otherwise remain unchanged.
         // Legacy callers resolve lazily to preserve that addressed-row no-op.
-        let resolved_segment = if settings.is_some_and(|settings| settings.require_managed_prefix) {
-            Some(
-                db::network_segment::for_managed_static_address(
-                    &mut *txn,
-                    ip_address,
-                    segment_type_guard,
+        let mut resolved_segment =
+            if settings.is_some_and(|settings| settings.require_managed_prefix) {
+                Some(
+                    db::network_segment::for_managed_static_address(
+                        &mut *txn,
+                        ip_address,
+                        segment_type_guard,
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let existing = db::machine_interface::find_by_mac_address(&mut *txn, mac_address).await?;
 
         if let Some(mut iface) = existing.into_iter().next() {
@@ -239,9 +251,9 @@ impl<'a> InterfacePreallocator<'a> {
                 {
                     return Ok(PreallocationSuccess::Skipped);
                 }
-                // Fixed assignment does not need a segment advisory lock. Keeping
-                // one across a batch update would reverse DHCP's lock order:
-                // ExpectedMachine first, then its allocation segment.
+                // Ordinary Fixed assignment needs only the interface lock.
+                // Reservation supersession below uses a nonblocking segment
+                // lock; atomic batches lock all inventory rows before this work.
                 db::machine_interface::lock_for_address_assignment(txn, iface.id).await?;
                 iface = db::machine_interface::find_one(&mut *txn, iface.id).await?;
                 if settings.is_some()
@@ -256,8 +268,21 @@ impl<'a> InterfacePreallocator<'a> {
             }
             if iface.addresses.is_empty() {
                 // No addresses -- safe to assign the static IP.
+                if settings.is_some_and(|settings| settings.explicit_fixed_policy) {
+                    let segment = match resolved_segment.take() {
+                        Some(segment) => segment,
+                        None => db::network_segment::for_static_address(txn, ip_address).await?,
+                    };
+                    db::machine_interface::release_parked_for_fixed_address(
+                        txn,
+                        mac_address,
+                        ip_address,
+                        &segment,
+                    )
+                    .await?;
+                    resolved_segment = Some(segment);
+                }
                 db::machine_interface_address::assign_static(txn, iface.id, ip_address).await?;
-
                 let segment = match resolved_segment {
                     Some(segment) => segment,
                     None => db::network_segment::for_static_address(txn, ip_address).await?,
@@ -324,6 +349,15 @@ impl<'a> InterfacePreallocator<'a> {
             let primary_interface = settings
                 .and_then(|settings| settings.primary_interface)
                 .unwrap_or(true);
+            if settings.is_some_and(|settings| settings.explicit_fixed_policy) {
+                db::machine_interface::release_parked_for_fixed_address(
+                    txn,
+                    mac_address,
+                    ip_address,
+                    &segment,
+                )
+                .await?;
+            }
             db::machine_interface::create_with_type(
                 txn,
                 std::slice::from_ref(&segment),
@@ -378,6 +412,8 @@ struct ExpectedInterfaceSettings {
     /// Require a managed prefix to contain the fixed address instead of
     /// falling back to `static-assignments`.
     require_managed_prefix: bool,
+    /// Explicit Fixed intent may replace the previous lifetime's reservation.
+    explicit_fixed_policy: bool,
 }
 
 #[cfg(test)]
@@ -427,7 +463,7 @@ mod tests {
         // enclosing ExpectedMachine update processes other declarations.
         let mut allocating = pool.txn_begin().await?;
         let result = preallocator
-            .update_expected_interface(&mut allocating, &expected_interface)
+            .update_expected_interface(&mut allocating, &expected_interface, true)
             .await?;
         assert_eq!(result, PreallocationSuccess::Assigned);
         let addresses =
@@ -463,7 +499,7 @@ mod tests {
         applying.spawn(async move {
             let preallocator = InterfacePreallocator::new(&applying_instrumentation, None);
             let result = preallocator
-                .update_expected_interface(&mut outer_txn, &applying_interface)
+                .update_expected_interface(&mut outer_txn, &applying_interface, true)
                 .await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((outer_txn, result))
         });
@@ -524,7 +560,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         let result = preallocator
-            .update_expected_interface(&mut txn, &expected_interface)
+            .update_expected_interface(&mut txn, &expected_interface, true)
             .await?;
         assert_eq!(result, PreallocationSuccess::Skipped);
         let addresses =

@@ -1325,8 +1325,13 @@ async fn test_preallocate_machine_interface_is_idempotent_without_static_assignm
         fixed_ip: Some(ip),
         ..Default::default()
     };
-    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_expected_interface, None)
-        .await?;
+    preallocate_expected_machine_interface(
+        txn.as_pgconn(),
+        &legacy_expected_interface,
+        false,
+        None,
+    )
+    .await?;
 
     // An explicit policy requires a managed prefix even when the exact
     // external reservation already exists. Resolve it before the idempotent
@@ -1335,10 +1340,14 @@ async fn test_preallocate_machine_interface_is_idempotent_without_static_assignm
         ip_allocation: Some(ExpectedInterfaceIpAllocation::Fixed),
         ..legacy_expected_interface
     };
-    let error =
-        preallocate_expected_machine_interface(txn.as_pgconn(), &explicit_expected_interface, None)
-            .await
-            .expect_err("an explicit fixed policy should require a managed prefix");
+    let error = preallocate_expected_machine_interface(
+        txn.as_pgconn(),
+        &explicit_expected_interface,
+        true,
+        None,
+    )
+    .await
+    .expect_err("an explicit fixed policy should require a managed prefix");
     assert!(matches!(error, DatabaseError::InvalidArgument(_)));
 
     let interfaces = find_by_mac_address(txn.as_pgconn(), mac).await?;
@@ -1808,7 +1817,7 @@ async fn expected_fixed_preserves_existing_and_removed_family_but_applies_role(
         fixed_ip: Some("192.0.2.100".parse()?),
         ..Default::default()
     };
-    preallocate_expected_machine_interface(&mut txn, &expected, None).await?;
+    preallocate_expected_machine_interface(&mut txn, &expected, true, None).await?;
     let preserved = find_one(&mut txn, interface.id).await?;
     assert_eq!(preserved.addresses, interface.addresses);
     assert_eq!(preserved.interface_type, InterfaceType::Bmc);
@@ -1824,7 +1833,7 @@ async fn expected_fixed_preserves_existing_and_removed_family_but_applies_role(
         AllocationType::Dhcp,
     )
     .await?;
-    preallocate_expected_machine_interface(&mut txn, &expected, None).await?;
+    preallocate_expected_machine_interface(&mut txn, &expected, true, None).await?;
     assert!(find_one(&mut txn, interface.id).await?.addresses.is_empty());
     assert!(can_apply_expected_allocation(&mut txn, interface.id, IpAddressFamily::Ipv6).await?);
     txn.commit().await?;
@@ -1906,7 +1915,13 @@ async fn test_expected_interface_role_controls_fixed_preallocation(
         };
 
         let mut txn = pool.txn_begin().await?;
-        preallocate_expected_machine_interface(txn.as_pgconn(), &expected_interface, None).await?;
+        preallocate_expected_machine_interface(
+            txn.as_pgconn(),
+            &expected_interface,
+            expected_interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Fixed),
+            None,
+        )
+        .await?;
         let interfaces =
             find_by_mac_address(txn.as_pgconn(), expected_interface.mac_address.unwrap()).await?;
         txn.commit().await?;
@@ -1949,7 +1964,13 @@ async fn test_fixed_host_preallocation_does_not_override_machine_wide_primary_se
     };
 
     let mut txn = pool.txn_begin().await?;
-    preallocate_expected_machine_interface(txn.as_pgconn(), &expected_interface, None).await?;
+    preallocate_expected_machine_interface(
+        txn.as_pgconn(),
+        &expected_interface,
+        expected_interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Fixed),
+        None,
+    )
+    .await?;
     let interface_id =
         find_by_mac_address(txn.as_pgconn(), expected_interface.mac_address.unwrap())
             .await?
@@ -1960,7 +1981,8 @@ async fn test_fixed_host_preallocation_does_not_override_machine_wide_primary_se
     // DHCP applies the ExpectedMachine-wide primary declaration. A later Site
     // Explorer pass must not replace it with the Host creation default.
     set_primary_interface(&interface_id, false, txn.as_pgconn()).await?;
-    preallocate_expected_machine_interface(txn.as_pgconn(), &expected_interface, None).await?;
+    preallocate_expected_machine_interface(txn.as_pgconn(), &expected_interface, true, None)
+        .await?;
     let interface = find_one(txn.as_pgconn(), interface_id).await?;
     txn.commit().await?;
 
@@ -1992,7 +2014,7 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
         fixed_ip: Some("198.51.100.61".parse()?),
         ..Default::default()
     };
-    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_hint, None).await?;
+    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_hint, true, None).await?;
     let interface = find_by_mac_address(txn.as_pgconn(), legacy_hint.mac_address.unwrap())
         .await?
         .pop()
@@ -2017,7 +2039,8 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
         fixed_ip: Some("203.0.113.64".parse()?),
         ..Default::default()
     };
-    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_typed_segment, None).await?;
+    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_typed_segment, false, None)
+        .await?;
     let legacy_interface =
         find_by_mac_address(txn.as_pgconn(), legacy_typed_segment.mac_address.unwrap())
             .await?
@@ -2035,7 +2058,7 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
         fixed_ip: Some("203.0.113.69".parse()?),
         ..Default::default()
     };
-    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_host_bmc, None).await?;
+    preallocate_expected_machine_interface(txn.as_pgconn(), &legacy_host_bmc, false, None).await?;
     let legacy_host_bmc_interface =
         find_by_mac_address(txn.as_pgconn(), legacy_host_bmc.mac_address.unwrap())
             .await?
@@ -2073,7 +2096,7 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
         ..Default::default()
     };
     let error =
-        preallocate_expected_machine_interface(txn.as_pgconn(), &misplaced_reservation, None)
+        preallocate_expected_machine_interface(txn.as_pgconn(), &misplaced_reservation, true, None)
             .await
             .expect_err("an exact reservation on another segment should be rejected");
     assert!(matches!(error, DatabaseError::InvalidArgument(_)));
@@ -2136,10 +2159,14 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
             ..Default::default()
         };
 
-        let error =
-            preallocate_expected_machine_interface(txn.as_pgconn(), &expected_interface, None)
-                .await
-                .expect_err(case.name);
+        let error = preallocate_expected_machine_interface(
+            txn.as_pgconn(),
+            &expected_interface,
+            expected_interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Fixed),
+            None,
+        )
+        .await
+        .expect_err(case.name);
         assert!(
             matches!(error, DatabaseError::InvalidArgument(_)),
             "case: {}",
@@ -2161,7 +2188,7 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
         fixed_ip: Some("198.51.100.62".parse()?),
         ..Default::default()
     };
-    let error = preallocate_expected_machine_interface(txn.as_pgconn(), &wrong_guard, None)
+    let error = preallocate_expected_machine_interface(txn.as_pgconn(), &wrong_guard, true, None)
         .await
         .expect_err("the typed segment guard should reject a different segment type");
     assert!(matches!(error, DatabaseError::InvalidArgument(_)));
@@ -2173,7 +2200,7 @@ async fn test_fixed_preallocation_resolves_managed_prefix_and_segment_type(
         fixed_ip: Some("203.0.113.63".parse()?),
         ..Default::default()
     };
-    let error = preallocate_expected_machine_interface(txn.as_pgconn(), &outside_guard, None)
+    let error = preallocate_expected_machine_interface(txn.as_pgconn(), &outside_guard, true, None)
         .await
         .expect_err("a guarded fixed IP should belong to a configured segment");
     assert!(matches!(error, DatabaseError::InvalidArgument(_)));
