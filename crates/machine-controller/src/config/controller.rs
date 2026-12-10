@@ -111,6 +111,10 @@ pub struct MachineStateControllerConfig {
     /// retained for configuration compatibility.
     #[serde(default = "MachineStateControllerConfig::max_bios_config_retries_default")]
     pub max_bios_config_retries: u32,
+    /// BOSS recovery threshold per operation, shared by submission and job failures.
+    /// Once the completed recovery count exceeds it, submissions no longer trigger power recovery.
+    #[serde(default = "MachineStateControllerConfig::max_boss_retries_default")]
+    pub max_boss_retries: u32,
     /// Allow new full-lockdown recovery states on Lenovo GB300 (LenovoAMI
     /// HG635N_V2) and Lenovo XCC ThinkSystem SR680a V3. Enable only after
     /// all state readers support RestoreFullLockdown. Disabling new entries
@@ -192,6 +196,7 @@ impl MachineStateControllerConfig {
             uefi_boot_wait: Duration::seconds(0),
             max_bios_config_retries: MachineStateControllerConfig::max_bios_config_retries_default(
             ),
+            max_boss_retries: Self::max_boss_retries_default(),
             full_lockdown_recovery_enabled: false,
             instance_reboot_queue_enabled: false,
             polling_bios_setup_stuck_threshold:
@@ -234,6 +239,10 @@ impl MachineStateControllerConfig {
         3
     }
 
+    fn max_boss_retries_default() -> u32 {
+        3
+    }
+
     pub fn polling_bios_setup_stuck_threshold_default() -> Duration {
         Duration::minutes(15)
     }
@@ -260,6 +269,7 @@ impl Default for MachineStateControllerConfig {
             uefi_boot_wait: MachineStateControllerConfig::uefi_boot_wait_default(),
             max_bios_config_retries: MachineStateControllerConfig::max_bios_config_retries_default(
             ),
+            max_boss_retries: Self::max_boss_retries_default(),
             full_lockdown_recovery_enabled: false,
             instance_reboot_queue_enabled: false,
             polling_bios_setup_stuck_threshold:

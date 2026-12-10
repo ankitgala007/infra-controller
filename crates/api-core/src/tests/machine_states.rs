@@ -1951,6 +1951,485 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
     }
 }
 
+const BOSS_RETRY_CONTROLLER: &str = "BOSS.1";
+const BOSS_RETRY_JOB: &str = "JID_boss_retry";
+
+/// Builds the persisted submission or job polling state for a BOSS operation.
+fn boss_retry_state(
+    erase: bool,
+    iteration: u32,
+    job_id: Option<&str>,
+    scheduled: bool,
+) -> ManagedHostState {
+    let cleanup_state = if erase {
+        CleanupState::SecureEraseBoss {
+            secure_erase_boss_context: SecureEraseBossContext {
+                boss_controller_id: BOSS_RETRY_CONTROLLER.to_string(),
+                secure_erase_jid: job_id.map(str::to_owned),
+                secure_erase_boss_state: if job_id.is_some() {
+                    SecureEraseBossState::WaitForJobCompletion
+                } else {
+                    SecureEraseBossState::SecureEraseBoss
+                },
+                iteration: Some(iteration),
+            },
+        }
+    } else {
+        CleanupState::CreateBossVolume {
+            create_boss_volume_context: CreateBossVolumeContext {
+                boss_controller_id: BOSS_RETRY_CONTROLLER.to_string(),
+                create_boss_volume_jid: job_id.map(str::to_owned),
+                create_boss_volume_state: match (job_id, scheduled) {
+                    (None, _) => CreateBossVolumeState::CreateBossVolume,
+                    (Some(_), false) => CreateBossVolumeState::WaitForJobScheduled,
+                    (Some(_), true) => CreateBossVolumeState::WaitForJobCompletion,
+                },
+                iteration: Some(iteration),
+            },
+        }
+    };
+    ManagedHostState::WaitingForCleanup {
+        cleanup_state,
+        cleanup_context: CleanupContext::Deprovision,
+    }
+}
+
+fn boss_http_error(status_code: http::StatusCode) -> libredfish::RedfishError {
+    libredfish::RedfishError::HTTPErrorCode {
+        url: String::new(),
+        status_code,
+        response_body: "BOSS test response".to_string(),
+    }
+}
+
+/// Produces a transport error by closing a loopback connection before sending a response.
+async fn boss_transport_error() -> libredfish::RedfishError {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = libredfish::reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(client.get(format!("http://{address}")).send(), async move {
+            drop(listener.accept().await.unwrap())
+        })
+    })
+    .await
+    .expect("loopback connection did not complete");
+    libredfish::RedfishError::ReqwestError(response.unwrap_err())
+}
+
+/// Checks persisted recovery and submission pacing for both storage writes.
+#[crate::sqlx_test]
+async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
+    use libredfish::{PowerState as RedfishPowerState, SystemPowerControl};
+
+    enum Outcome {
+        Error {
+            message: &'static str,
+            writes: usize,
+        },
+        Recover,
+        Resubmit,
+    }
+
+    struct Case {
+        name: &'static str,
+        age_minutes: i64,
+        iteration: u32,
+        error: libredfish::RedfishError,
+        expect: Outcome,
+    }
+
+    let mut config = get_config();
+    config.machine_state_controller.max_boss_retries = 1;
+    config.machine_state_controller.power_down_wait = Duration::zero();
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let mh = create_managed_host(&env).await;
+    let bmc_host = mh
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .status
+        .bmc_info
+        .ip
+        .unwrap()
+        .to_string();
+    let rejected = || boss_http_error(http::StatusCode::INTERNAL_SERVER_ERROR);
+    env.redfish_sim
+        .set_boss_controller(Some(libredfish::BossController {
+            id: BOSS_RETRY_CONTROLLER.to_string(),
+            drives: None,
+        }));
+    // An empty volume collection is not a completed decommission job.
+    const CONTROLLER_URI: &str = "/redfish/v1/Systems/System.Embedded.1/Storage/BOSS.1";
+    const VOLUMES_URI: &str = concat!(
+        "/redfish/v1/Systems/System.Embedded.1/Storage/BOSS.1",
+        "/Volumes"
+    );
+    env.redfish_sim.set_resource(
+        CONTROLLER_URI,
+        serde_json::json!({"Volumes": {"@odata.id": VOLUMES_URI}}),
+    );
+    env.redfish_sim.set_resource(
+        VOLUMES_URI,
+        serde_json::json!({"Members@odata.count": 0, "Members": []}),
+    );
+
+    for erase in [true, false] {
+        let cases = [
+            // Unavailable outcomes take priority even after recovery is exhausted.
+            Case {
+                name: "transport unavailable",
+                age_minutes: 10,
+                iteration: 2,
+                error: boss_transport_error().await,
+                expect: Outcome::Error { message: "unreachable", writes: 1 },
+            },
+            // HTTP unavailability stays out of recovery after the grace period.
+            Case {
+                name: "HTTP 503",
+                age_minutes: 10,
+                iteration: 1,
+                error: boss_http_error(http::StatusCode::SERVICE_UNAVAILABLE),
+                expect: Outcome::Error { message: "HTTP status 503", writes: 1 },
+            },
+            // The legacy message reaches the BOSS-only typed readiness check.
+            Case {
+                name: "Lifecycle Controller not ready",
+                age_minutes: 10,
+                iteration: 1,
+                error: libredfish::RedfishError::GenericError {
+                    error: "the lifecycle controller is not ready to accept provisioning requests; lc_status: Busy".to_string(),
+                },
+                expect: Outcome::Error { message: "the lifecycle controller is not ready", writes: 1 },
+            },
+            // The grace period delays recovery, not the storage write.
+            Case {
+                name: "rejected inside grace period",
+                age_minutes: 0,
+                iteration: 1,
+                error: rejected(),
+                expect: Outcome::Error { message: "HTTP status 500", writes: 2 },
+            },
+            // The configured threshold is inclusive for recovery.
+            Case {
+                name: "rejected at recovery threshold",
+                age_minutes: 10,
+                iteration: 1,
+                error: rejected(),
+                expect: Outcome::Recover,
+            },
+            // Repeated rejection after exhaustion writes only the wait outcome.
+            // The next accepted submission enters ordinary job polling.
+            Case {
+                name: "rejected then accepted above threshold",
+                age_minutes: 0,
+                iteration: 2,
+                error: rejected(),
+                expect: Outcome::Resubmit,
+            },
+        ];
+
+        for Case {
+            name,
+            age_minutes,
+            iteration,
+            error,
+            expect,
+        } in cases
+        {
+            env.redfish_sim
+                .set_power_state(&bmc_host, RedfishPowerState::On);
+            let start = boss_retry_state(erase, iteration, None, false);
+            set_host_controller_state_stuck_in(&env, mh.id, &start, age_minutes).await;
+            let before = mh.host().db_machine(&env.pool).await;
+            let results = [
+                Err(error),
+                Err(rejected()),
+                Ok(Some(BOSS_RETRY_JOB.to_string())),
+            ];
+            if erase {
+                env.redfish_sim.script_boss_decommission(&bmc_host, results);
+            } else {
+                env.redfish_sim.script_boss_create(&bmc_host, results);
+            }
+            let reads_before = env.redfish_sim.resource_requests().len();
+            let create_before = env.redfish_sim.boss_create_requests(&bmc_host).len();
+            let checkpoint = env.redfish_sim.timepoint();
+            let assert_writes = |count| {
+                let actions = env
+                    .redfish_sim
+                    .actions_since(&checkpoint)
+                    .for_host(&bmc_host);
+                let erases: Vec<_> = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        RedfishSimAction::DecommissionStorageController { controller_id } => {
+                            Some(controller_id.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    erases,
+                    vec![BOSS_RETRY_CONTROLLER; if erase { count } else { 0 }],
+                    "{name}"
+                );
+                assert_eq!(
+                    env.redfish_sim.boss_create_requests(&bmc_host)[create_before..],
+                    vec![
+                        (BOSS_RETRY_CONTROLLER.to_string(), "VD_0".to_string());
+                        if erase { 0 } else { count }
+                    ],
+                    "{name}"
+                );
+            };
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let host = mh.host().db_machine(&env.pool).await;
+            assert_writes(1);
+            match expect {
+                Outcome::Error { message, writes } => {
+                    for count in 1..=writes {
+                        if count > 1 {
+                            env.run_machine_state_controller_iteration_no_requeue()
+                                .await;
+                        }
+                        let current = mh.host().db_machine(&env.pool).await;
+                        assert_eq!(current.current_state(), &start, "{name}");
+                        assert_eq!(
+                            current.current_version(),
+                            before.current_version(),
+                            "{name}"
+                        );
+                        assert!(
+                            matches!(&current.controller_state_outcome, Some(PersistentStateHandlerOutcome::Error { err, .. }) if err.contains(message)),
+                            "{name}: {:?}",
+                            current.controller_state_outcome
+                        );
+                        assert_writes(count);
+                    }
+                }
+                Outcome::Recover => {
+                    let (saved_iteration, job_id, failure, power) = match host.current_state() {
+                        ManagedHostState::WaitingForCleanup {
+                            cleanup_state:
+                                CleanupState::SecureEraseBoss {
+                                    secure_erase_boss_context:
+                                        SecureEraseBossContext {
+                                            secure_erase_boss_state:
+                                                SecureEraseBossState::HandleJobFailure {
+                                                    failure,
+                                                    power_state,
+                                                },
+                                            iteration,
+                                            secure_erase_jid,
+                                            ..
+                                        },
+                                },
+                            ..
+                        } if erase => (iteration, secure_erase_jid, failure, power_state),
+                        ManagedHostState::WaitingForCleanup {
+                            cleanup_state:
+                                CleanupState::CreateBossVolume {
+                                    create_boss_volume_context:
+                                        CreateBossVolumeContext {
+                                            create_boss_volume_state:
+                                                CreateBossVolumeState::HandleJobFailure {
+                                                    failure,
+                                                    power_state,
+                                                },
+                                            iteration,
+                                            create_boss_volume_jid,
+                                            ..
+                                        },
+                                },
+                            ..
+                        } if !erase => (iteration, create_boss_volume_jid, failure, power_state),
+                        state => panic!("{name}: expected recovery, got {state:?}"),
+                    };
+                    assert_eq!(
+                        (*saved_iteration, job_id.as_deref(), *power),
+                        (Some(iteration), None, PowerState::Off),
+                        "{name}"
+                    );
+                    assert!(failure.contains("HTTP status 500"), "{name}: {failure}");
+
+                    let recovery = env.redfish_sim.timepoint();
+                    for _ in 0..4 {
+                        env.run_machine_state_controller_iteration_no_requeue()
+                            .await;
+                    }
+                    let recovered = mh.host().db_machine(&env.pool).await;
+                    assert_eq!(
+                        recovered.current_state(),
+                        &boss_retry_state(erase, iteration + 1, None, false),
+                        "{name}"
+                    );
+                    let actions = env.redfish_sim.actions_since(&recovery).for_host(&bmc_host);
+                    assert!(
+                        matches!(
+                            actions.as_slice(),
+                            [
+                                RedfishSimAction::Power(SystemPowerControl::ForceOff),
+                                RedfishSimAction::BmcReset(_),
+                                RedfishSimAction::Power(SystemPowerControl::On),
+                            ]
+                        ),
+                        "{name}: {actions:?}"
+                    );
+                    assert_writes(1);
+                }
+                Outcome::Resubmit => {
+                    let action = if erase {
+                        "decommission"
+                    } else {
+                        "create volume"
+                    };
+                    let reason = format!(
+                        "BOSS {action} on {BOSS_RETRY_CONTROLLER} failed after {iteration} recovery attempts; waiting for manual intervention"
+                    );
+                    for count in [1, 2] {
+                        let waiting = mh.host().db_machine(&env.pool).await;
+                        assert_eq!(waiting.current_state(), &start, "{name}");
+                        assert_eq!(
+                            waiting.current_version(),
+                            before.current_version(),
+                            "{name}"
+                        );
+                        assert!(
+                            matches!(&waiting.controller_state_outcome, Some(PersistentStateHandlerOutcome::Wait { reason: actual, .. })
+                                if actual.starts_with(&reason) && actual.contains("HTTP status 500")),
+                            "{name}: {:?}",
+                            waiting.controller_state_outcome
+                        );
+                        assert_writes(count);
+                        env.run_machine_state_controller_iteration_no_requeue()
+                            .await;
+                    }
+                    let accepted = mh.host().db_machine(&env.pool).await;
+                    assert_eq!(
+                        accepted.current_state(),
+                        &boss_retry_state(erase, iteration, Some(BOSS_RETRY_JOB), false),
+                        "{name}"
+                    );
+                    assert_writes(3);
+                }
+            }
+            assert_eq!(
+                env.redfish_sim.resource_requests().len(),
+                reads_before,
+                "{name}"
+            );
+            if !matches!(expect, Outcome::Recover) {
+                let actions = env
+                    .redfish_sim
+                    .actions_since(&checkpoint)
+                    .for_host(&bmc_host);
+                assert!(
+                    !actions.iter().any(|action| matches!(
+                        action,
+                        RedfishSimAction::Power(_) | RedfishSimAction::BmcReset(_)
+                    )),
+                    "{name}: {actions:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A reported failed job permits resubmission above the threshold; a failed
+/// status lookup must preserve the job and its version instead.
+#[crate::sqlx_test]
+async fn test_dell_boss_exhausted_job_failure(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let mh = create_managed_host(&env).await;
+    let bmc_host = mh
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .status
+        .bmc_info
+        .ip
+        .unwrap()
+        .to_string();
+    // Create also polls before the scheduled job can reboot. Exercise that
+    // distinct branch as well as the two operation-specific completion modes.
+    for (erase, scheduled) in [(true, true), (false, false), (false, true)] {
+        let start = boss_retry_state(erase, 4, Some(BOSS_RETRY_JOB), scheduled);
+        for (name, reported_state, expected, lookup_error) in [
+            // A failed lookup is not evidence that the job failed.
+            (
+                "lookup failed",
+                None,
+                start.clone(),
+                Some("HTTP status 503"),
+            ),
+            // A reported failure releases the job so the next iteration can submit.
+            (
+                "job failed",
+                Some(libredfish::JobState::Failed),
+                boss_retry_state(erase, 4, None, false),
+                None,
+            ),
+        ] {
+            set_host_controller_state_stuck_in(&env, mh.id, &start, 10).await;
+            let before = mh.host().db_machine(&env.pool).await;
+            let checkpoint = env.redfish_sim.timepoint();
+            let create_before = env.redfish_sim.boss_create_requests(&bmc_host).len();
+            if let Some(job_state) = reported_state {
+                env.redfish_sim.set_job_state_sequence(vec![job_state]);
+            } else {
+                env.redfish_sim.fail_next_job_state_read(boss_http_error(
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                ));
+            }
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let host = mh.host().db_machine(&env.pool).await;
+            assert_eq!(
+                host.current_state(),
+                &expected,
+                "{name}: erase={erase}, scheduled={scheduled}"
+            );
+            if let Some(lookup_error) = lookup_error {
+                assert_eq!(host.current_version(), before.current_version(), "{name}");
+                assert!(
+                    matches!(&host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Error { err, .. })
+                        if err.contains("after 4 recovery attempts; waiting for manual intervention")
+                            && err.contains("get_job_state")
+                            && err.contains(lookup_error)),
+                    "{name}: {:?}",
+                    host.controller_state_outcome
+                );
+            }
+            assert!(
+                !env.redfish_sim
+                    .actions_since(&checkpoint)
+                    .all_hosts()
+                    .iter()
+                    .any(|action| matches!(
+                        action,
+                        RedfishSimAction::Power(_)
+                            | RedfishSimAction::BmcReset(_)
+                            | RedfishSimAction::DecommissionStorageController { .. }
+                    )),
+                "{name}: polling should not write or recover"
+            );
+            assert_eq!(
+                env.redfish_sim.boss_create_requests(&bmc_host).len(),
+                create_before,
+                "{name}"
+            );
+        }
+    }
+}
+
 #[crate::sqlx_test]
 async fn test_repeated_initial_discovery_cleanup_failure_preserves_host_init_source(
     pool: sqlx::PgPool,

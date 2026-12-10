@@ -350,7 +350,34 @@ or not reported, NICo performs the following additional storage cleanup:
 When a BOSS controller reports zero drives, NICo skips BOSS secure erase and
 volume creation. Scout host cleanup and post-cleanup validation still run.
 
-If the Redfish job fails, NICo retries the job path and, if required, power-cycles the host as part of the recovery loop.
+Each operation shares one recovery budget between submission and job failures.
+A submission error reporting an unreachable BMC, HTTP 503, or Lifecycle
+Controller not ready does not trigger power recovery on either backend.
+While recovery is available, other failures can start recovery once the
+current sub-state is five minutes old. During that grace period, NICo can
+retry a failed submission on the next controller iteration.
+
+Recovery powers off the host, resets the BMC, and powers the host back on.
+Returning to submission increments the completed recovery count. When the
+count exceeds `machine_state_controller.max_boss_retries` (default `3`),
+NICo retries failed submissions on subsequent controller iterations without
+another power recovery. If the BMC reports a failed job or a job that needs
+intervention, NICo returns to submission after the grace period. If reading
+job status fails above the threshold, NICo keeps polling that job.
+
+Check the `Reason` field in
+`nico-admin-cli -a <core-api-url> managed-host show <machine-id>`. A rejected
+submission above the recovery threshold reports the controller, operation,
+completed recovery count, and that NICo is waiting for manual intervention.
+A BMC connection error can appear instead; no request is sent when the
+controller cannot connect. Restore BMC access, resolve the BMC or storage
+error using your site's approved procedure, and check `Reason` again. If the
+failure persists, contact your site's hardware support team.
+
+Check Redfish job status if a job exists. Do not create `VD_0` by hand: let
+NICo submit volume creation and verify the resulting job. An empty volume
+collection does not resume erase. Erase advances after the decommission job
+completes or through the existing pre-job zero-drive skip.
 
 ### InfiniBand Cleanup
 
@@ -428,9 +455,9 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
 | `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining service VPC memberships on the instance, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
-| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, or skipping the erase because the controller reports zero drives. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
+| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage or handling a decommission submission or job failure. | See [Dell BOSS Cleanup](#dell-boss-cleanup). |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |
-| `WaitingForCleanup/CreateBossVolume` | NICo is recreating the Dell BOSS virtual disk. | Check Redfish job status and confirm the recreated volume is `VD_0`. |
+| `WaitingForCleanup/CreateBossVolume` | NICo is recreating the Dell BOSS virtual disk or handling a volume creation submission or job failure. | See [Dell BOSS Cleanup](#dell-boss-cleanup). |
 | `BomValidating/UpdatingInventory` | Cleanup completed and NICo is validating inventory. | Check BMC reachability, inventory collection, firmware update status, and blocking health reports. |
 | `Failed` with `NVMECleanFailed` | Storage cleanup failed. | Keep the host out of allocation, inspect the cleanup error message, remediate the storage issue, and rerun the approved cleanup recovery path. |
 

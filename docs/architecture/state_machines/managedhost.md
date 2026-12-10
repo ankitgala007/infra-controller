@@ -1253,13 +1253,16 @@ stateDiagram-v2
 
     C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : Otherwise, continue with the saved controller ID
     C_SEB_UnlockHost --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
-    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Otherwise, submit erase for the saved controller ID
+    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Erase submission succeeds
     C_SEB_SecureEraseBoss --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
+    C_SEB_SecureEraseBoss --> C_SEB_HandleJobFailure : Submission fails after grace and recovery is allowed
+    C_SEB_SecureEraseBoss --> C_SEB_SecureEraseBoss : Submission error while BMC unavailable, within grace, or after recovery exhausted#59; retry next iteration
     C_SEB_WaitForJobCompletion --> C_HostCleanup : Job success
-    C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fail
-    C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Wait job to complete
+    C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job or lookup fails after grace and recovery is allowed
+    C_SEB_WaitForJobCompletion --> C_SEB_SecureEraseBoss : BMC reports job failure after grace and recovery is exhausted
+    C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Job pending, failure within grace, or lookup fails after recovery is exhausted
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power off OR Power on if needed
-    C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry
+    C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry with recovery count incremented
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power cycle (Off / On)
     C_HostCleanup --> C_HostCleanup : Wait for cleanup
     C_HostCleanup --> C_SBV_CreateBossVolume : if BOSS cleanup ran
@@ -1268,20 +1271,52 @@ stateDiagram-v2
     state "Reset/DeletingCrs" as C_Reset
     C_HostCleanup --> c_return_context : No BOSS controller or BOSS reports zero drives
 
-    C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled
-    C_SBV_WaitForJobScheduled --> C_SBV_RebootHost
+    C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled : Create submission succeeds
+    C_SBV_CreateBossVolume --> C_SBV_HandleJobFailure : Submission fails after grace and recovery is allowed
+    C_SBV_CreateBossVolume --> C_SBV_CreateBossVolume : Submission error while BMC unavailable, within grace, or after recovery exhausted#59; retry next iteration
+    C_SBV_WaitForJobScheduled --> C_SBV_RebootHost : Job awaits reset
+    C_SBV_WaitForJobScheduled --> C_SBV_WaitForJobCompletion : Job already completed
+    C_SBV_WaitForJobScheduled --> C_SBV_HandleJobFailure : Job or lookup fails after grace and recovery is allowed
+    C_SBV_WaitForJobScheduled --> C_SBV_CreateBossVolume : BMC reports job failure after grace and recovery is exhausted
+    C_SBV_WaitForJobScheduled --> C_SBV_WaitForJobScheduled : Job pending, failure within grace, or lookup fails after recovery is exhausted
     C_SBV_RebootHost --> C_SBV_WaitForJobCompletion
-    C_SBV_WaitForJobCompletion --> C_SBV_HandleJobFailure : Job fail
-    C_SBV_WaitForJobCompletion --> C_SBV_LockHost : Job success
-    C_SBV_WaitForJobCompletion --> C_SBV_WaitForJobCompletion : Wait job to complete
+    C_SBV_WaitForJobCompletion --> C_SBV_HandleJobFailure : Job or lookup fails after grace and recovery is allowed
+    C_SBV_WaitForJobCompletion --> C_SBV_CreateBossVolume : BMC reports job failure after grace and recovery is exhausted
+    C_SBV_WaitForJobCompletion --> C_SBV_LockHost : Job success, reset or deprovision
+    C_SBV_WaitForJobCompletion --> C_InitialDiscovery : Job success, initial discovery
+    C_SBV_WaitForJobCompletion --> C_SBV_WaitForJobCompletion : Job pending, failure within grace, or lookup fails after recovery is exhausted
     C_SBV_HandleJobFailure --> C_SBV_HandleJobFailure : Power off OR Power on if needed
-    C_SBV_HandleJobFailure --> C_SBV_CreateBossVolume : Retry
+    C_SBV_HandleJobFailure --> C_SBV_CreateBossVolume : Retry with recovery count incremented
     C_SBV_HandleJobFailure --> C_SBV_HandleJobFailure : Power cycle (Off / On)
     C_SBV_LockHost --> c_return_context
     c_return_context --> BomValidating_BV_UpdatingInventory : Deprovision, retain Cleanup context and NIC readiness qualification obligation
     c_return_context --> C_InitialDiscovery : Initial discovery cleanup
     c_return_context --> C_Reset : Reset cleanup
 ```
+
+For each BOSS operation, submission and job failures share the same power
+recovery path and `iteration` count. A submission error reporting an unreachable
+BMC, HTTP 503, or Lifecycle Controller not ready returns without starting recovery
+on either backend. While recovery is available, other submission failures
+within five minutes of entering the sub-state return an error, and the next
+iteration can submit again.
+
+After the grace period, eligible failures enter `HandleJobFailure`: power off
+the host, reset the BMC, power on the host, then increment `iteration` when
+returning to submission. Recovery is allowed while `iteration` is at or below
+`machine_state_controller.max_boss_retries` (default `3`).
+
+Above the threshold, submission failures other than those availability errors
+wait for manual intervention without a state transition or power recovery.
+The next controller iteration retries the submission. If the BMC reports a
+failed job or a job that needs intervention,
+the handler clears the job ID and returns to submission after the five-minute
+grace period. A failed status lookup above the threshold returns an error and
+keeps the job ID. An accepted submission follows the normal job polling path.
+An empty volume collection does not complete decommission; the existing
+pre-job zero-drive skip is separate.
+See [Dell BOSS Cleanup](../../operations/tenant-lifecycle-cleanup.md#dell-boss-cleanup)
+for operator steps.
 
 ## Measuring and PostAssignedMeasuring State Details
 

@@ -2015,6 +2015,7 @@ impl MachineStateHandler {
                     CleanupState::SecureEraseBoss {
                         secure_erase_boss_context,
                     } => {
+                        let max_retries = ctx.services.site_config.machine_state_controller.max_boss_retries;
                         let boss_controller_id =
                             secure_erase_boss_context.boss_controller_id.clone();
 
@@ -2102,34 +2103,18 @@ impl MachineStateHandler {
                                 Ok(StateHandlerOutcome::transition(next_state))
                             }
                             SecureEraseBossState::SecureEraseBoss => {
-                                let outcome = bmc
-                                    .storage()
-                                    .map_err(|e| platform_error("storage", e.into()))?
-                                    .decommission_controller(
-                                        &secure_erase_boss_context.boss_controller_id,
-                                    )
-                                    .await
-                                    .map_err(|e| platform_error("decommission_controller", e))?;
-                                let jid = platform_config::vendor_job_id(&outcome)
-                                    .map(|job_id| job_id.to_string());
-
-                                let next_state = waiting_for_cleanup_state(
-                                    CleanupState::SecureEraseBoss {
-                                        secure_erase_boss_context: SecureEraseBossContext {
-                                            boss_controller_id,
-                                            secure_erase_jid: jid,
-                                            secure_erase_boss_state:
-                                                SecureEraseBossState::WaitForJobCompletion,
-                                            iteration: secure_erase_boss_context.iteration,
-                                        },
-                                    },
+                                submit_boss_operation(
+                                    &bmc,
+                                    boss_controller_id,
+                                    secure_erase_boss_context.iteration,
+                                    true,
                                     *cleanup_context,
-                                );
-
-                                Ok(StateHandlerOutcome::transition(next_state))
+                                    mh_snapshot.host_snapshot.state.version,
+                                    max_retries,
+                                ).await
                             }
                             SecureEraseBossState::WaitForJobCompletion => {
-                                wait_for_boss_controller_job_to_complete(&bmc, mh_snapshot).await
+                                wait_for_boss_controller_job_to_complete(&bmc, mh_snapshot, max_retries).await
                             }
                             SecureEraseBossState::HandleJobFailure {
                                 failure: _,
@@ -2178,36 +2163,20 @@ impl MachineStateHandler {
                     CleanupState::CreateBossVolume {
                         create_boss_volume_context,
                     } => {
+                        let max_retries = ctx.services.site_config.machine_state_controller.max_boss_retries;
                         let boss_controller_id =
                             create_boss_volume_context.boss_controller_id.clone();
                         match create_boss_volume_context.create_boss_volume_state {
                             CreateBossVolumeState::CreateBossVolume => {
-                                let outcome = bmc
-                                    .storage()
-                                    .map_err(|e| platform_error("storage", e.into()))?
-                                    .create_volume(
-                                        &create_boss_volume_context.boss_controller_id,
-                                        "VD_0",
-                                    )
-                                    .await
-                                    .map_err(|e| platform_error("create_volume", e))?;
-                                let jid = platform_config::vendor_job_id(&outcome)
-                                    .map(|job_id| job_id.to_string());
-
-                                let next_state = waiting_for_cleanup_state(
-                                    CleanupState::CreateBossVolume {
-                                        create_boss_volume_context: CreateBossVolumeContext {
-                                            boss_controller_id,
-                                            create_boss_volume_jid: jid,
-                                            create_boss_volume_state:
-                                                CreateBossVolumeState::WaitForJobScheduled,
-                                            iteration: create_boss_volume_context.iteration,
-                                        },
-                                    },
+                                submit_boss_operation(
+                                    &bmc,
+                                    boss_controller_id,
+                                    create_boss_volume_context.iteration,
+                                    false,
                                     *cleanup_context,
-                                );
-
-                                Ok(StateHandlerOutcome::transition(next_state))
+                                    mh_snapshot.host_snapshot.state.version,
+                                    max_retries,
+                                ).await
                             }
                             CreateBossVolumeState::WaitForJobScheduled => {
                                 let job_id = create_boss_volume_context
@@ -2226,6 +2195,7 @@ impl MachineStateHandler {
                                     boss_controller_id,
                                     job_id,
                                     create_boss_volume_context.iteration,
+                                    max_retries,
                                 )
                                 .await
                             }
@@ -2252,7 +2222,7 @@ impl MachineStateHandler {
                                 Ok(StateHandlerOutcome::transition(next_state))
                             }
                             CreateBossVolumeState::WaitForJobCompletion => {
-                                wait_for_boss_controller_job_to_complete(&bmc, mh_snapshot).await
+                                wait_for_boss_controller_job_to_complete(&bmc, mh_snapshot, max_retries).await
                             }
                             CreateBossVolumeState::LockHost => {
                                 if should_reenable_boss_lockdown(
@@ -14356,61 +14326,151 @@ fn boss_controller_reports_no_drives(controller: &BootController) -> bool {
     controller.drive_count == Some(0)
 }
 
+/// Storage readiness can recover without power recovery. BIOS apply must still
+/// restart the host on `NotReady` when GBx00 BIOS attributes have not been
+/// reported since a BMC restart (bmc-drivers/src/bios/nvidia/gbx00.rs, `apply`).
+fn boss_submission_unavailable(error: &PlatformError) -> bool {
+    bios_config::bmc_unavailable(error) || matches!(error, PlatformError::NotReady { .. })
+}
+
+/// Submits once per controller iteration, even after the power recovery
+/// budget is exhausted. An exhausted rejection waits without changing state.
+async fn submit_boss_operation(
+    bmc: &BackendBmc,
+    boss_controller_id: String,
+    iteration: Option<u32>,
+    secure_erase: bool,
+    cleanup_context: CleanupContext,
+    state_version: ConfigVersion,
+    max_retries: u32,
+) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
+    let storage = bmc
+        .storage()
+        .map_err(|e| platform_error("storage", e.into()))?;
+    let (result, operation, action) = if secure_erase {
+        (
+            storage.decommission_controller(&boss_controller_id).await,
+            "decommission_controller",
+            "decommission",
+        )
+    } else {
+        (
+            storage.create_volume(&boss_controller_id, "VD_0").await,
+            "create_volume",
+            "create volume",
+        )
+    };
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) if boss_submission_unavailable(&error) => {
+            return Err(platform_error(operation, error));
+        }
+        Err(error) => {
+            let iterations = iteration.unwrap_or_default();
+            if iterations > max_retries {
+                return Ok(StateHandlerOutcome::wait(format!(
+                    "BOSS {action} on {boss_controller_id} failed after {iterations} recovery attempts; \
+                     waiting for manual intervention: {error}"
+                )));
+            }
+            return handle_boss_controller_job_error(
+                boss_controller_id,
+                iterations,
+                secure_erase,
+                cleanup_context,
+                BossFailure::Submission(platform_error(operation, error)),
+                state_version.since_state_change(),
+                max_retries,
+            );
+        }
+    };
+    let jid = platform_config::vendor_job_id(&outcome).map(|job_id| job_id.to_string());
+    let cleanup_state = if secure_erase {
+        CleanupState::SecureEraseBoss {
+            secure_erase_boss_context: SecureEraseBossContext {
+                boss_controller_id,
+                secure_erase_jid: jid,
+                secure_erase_boss_state: SecureEraseBossState::WaitForJobCompletion,
+                iteration,
+            },
+        }
+    } else {
+        CleanupState::CreateBossVolume {
+            create_boss_volume_context: CreateBossVolumeContext {
+                boss_controller_id,
+                create_boss_volume_jid: jid,
+                create_boss_volume_state: CreateBossVolumeState::WaitForJobScheduled,
+                iteration,
+            },
+        }
+    };
+    Ok(StateHandlerOutcome::transition(waiting_for_cleanup_state(
+        cleanup_state,
+        cleanup_context,
+    )))
+}
+
+/// Only a failure reported by the BMC can release an existing job after
+/// recovery is exhausted. A status read error does not establish its outcome.
+enum BossFailure {
+    Submission(StateHandlerError),
+    StatusRead(StateHandlerError),
+    ReportedJob(StateHandlerError),
+}
+
 fn handle_boss_controller_job_error(
     boss_controller_id: String,
     iterations: u32,
     secure_erase_boss_controller: bool,
     cleanup_context: CleanupContext,
-    err: StateHandlerError,
+    failure: BossFailure,
     time_since_state_change: chrono::TimeDelta,
+    max_retries: u32,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
-    // Wait for 5 minutes before declaring a true failure and transition to the error handling state.
-    // As we use this function to handle two different kinds of errors (and maybe others in the future),
-    // the defensive nature of this check will be broadly helpful to differentiate between transient errors
-    // and true failures. Here is one particular edge case:
-    // It takes a little time between creating and scheduling the secure erase job.
-    // If the state machine queries the BMC for the job's state prior to the job being scheduled,
-    // the BMC's job service will return a 404. Wait here for five minutes to ensure
-    // that the job is scheduled prior to declaring an error.
+    let (err, reported_failure) = match failure {
+        BossFailure::Submission(err) | BossFailure::StatusRead(err) => (err, false),
+        BossFailure::ReportedJob(err) => (err, true),
+    };
+    // Allow five minutes in the current sub-state before recovery. For example,
+    // iDRAC can return 404 for a new job before its job service schedules it.
     if time_since_state_change.num_minutes() < 5 {
         return Err(err);
     }
 
-    // we have retried this operation too many times, lets wait for manual intervention
-    if iterations > 3 {
-        let action = match secure_erase_boss_controller {
-            true => "secure erase",
-            false => "create the R1 volume on",
-        };
-
+    let recovery_exhausted = iterations > max_retries;
+    if recovery_exhausted && !reported_failure {
         return Err(StateHandlerError::GenericError(eyre::eyre!(
-            "we have gone through {} iterations of trying to {action} the BOSS controller; waiting for manual intervention: {err}",
-            iterations
+            "could not read BOSS job status after {iterations} recovery attempts; waiting for manual intervention: {err}"
         )));
     }
 
-    // failure path
     let cleanup_state = match secure_erase_boss_controller {
-        // the job to decomission the boss controller failed--lets retry
         true => CleanupState::SecureEraseBoss {
             secure_erase_boss_context: SecureEraseBossContext {
                 boss_controller_id,
                 secure_erase_jid: None,
-                secure_erase_boss_state: SecureEraseBossState::HandleJobFailure {
-                    failure: err.to_string(),
-                    power_state: ExpectedPowerState::Off,
+                secure_erase_boss_state: if recovery_exhausted {
+                    SecureEraseBossState::SecureEraseBoss
+                } else {
+                    SecureEraseBossState::HandleJobFailure {
+                        failure: err.to_string(),
+                        power_state: ExpectedPowerState::Off,
+                    }
                 },
                 iteration: Some(iterations),
             },
         },
-        // the job to crate the R1 Volume on top of the BOSS controller failed--lets retry
         false => CleanupState::CreateBossVolume {
             create_boss_volume_context: CreateBossVolumeContext {
                 boss_controller_id,
                 create_boss_volume_jid: None,
-                create_boss_volume_state: CreateBossVolumeState::HandleJobFailure {
-                    failure: err.to_string(),
-                    power_state: ExpectedPowerState::Off,
+                create_boss_volume_state: if recovery_exhausted {
+                    CreateBossVolumeState::CreateBossVolume
+                } else {
+                    CreateBossVolumeState::HandleJobFailure {
+                        failure: err.to_string(),
+                        power_state: ExpectedPowerState::Off,
+                    }
                 },
                 iteration: Some(iterations),
             },
@@ -14428,6 +14488,7 @@ async fn wait_for_boss_controller_job_to_scheduled(
     boss_controller_id: String,
     job_id: VendorJobId,
     iteration: Option<u32>,
+    max_retries: u32,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     let cleanup_context = current_cleanup_context(mh_snapshot)?;
     let job_status = match bmc.operation_status(&idrac_job(job_id.clone())).await {
@@ -14438,8 +14499,9 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 iteration.unwrap_or_default(),
                 false,
                 cleanup_context,
-                platform_error("get_job_state", e),
+                BossFailure::StatusRead(platform_error("get_job_state", e)),
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
+                max_retries,
             );
         }
     };
@@ -14481,11 +14543,12 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 iteration.unwrap_or_default(),
                 false,
                 cleanup_context,
-                StateHandlerError::GenericError(eyre::eyre!(
+                BossFailure::ReportedJob(StateHandlerError::GenericError(eyre::eyre!(
                     "CreateBossVolume: job {job_id} failed for {} with state {job_status:#?}",
                     mh_snapshot.host_snapshot.id,
-                )),
+                ))),
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
+                max_retries,
             );
         }
         OperationStatus::Running { .. } => {
@@ -14501,6 +14564,7 @@ async fn wait_for_boss_controller_job_to_scheduled(
 async fn wait_for_boss_controller_job_to_complete(
     bmc: &BackendBmc,
     mh_snapshot: &ManagedHostStateSnapshot,
+    max_retries: u32,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     let cleanup_context = current_cleanup_context(mh_snapshot)?;
     let (boss_controller_id, boss_job_id, iterations, secure_erase_boss_controller) =
@@ -14575,8 +14639,9 @@ async fn wait_for_boss_controller_job_to_complete(
                 iterations,
                 secure_erase_boss_controller,
                 cleanup_context,
-                platform_error("get_job_state", e),
+                BossFailure::StatusRead(platform_error("get_job_state", e)),
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
+                max_retries,
             );
         }
     };
@@ -14620,10 +14685,11 @@ async fn wait_for_boss_controller_job_to_complete(
                 iterations,
                 secure_erase_boss_controller,
                 cleanup_context,
-                StateHandlerError::GenericError(eyre::eyre!(
+                BossFailure::ReportedJob(StateHandlerError::GenericError(eyre::eyre!(
                     "job {job_id} will not complete because it is in a failure state: {job_status:#?}",
-                )),
+                ))),
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
+                max_retries,
             )
         }
         // The job is still running (hopefully...); wait for the job to complete
@@ -16222,6 +16288,15 @@ mod tests {
     use regex::Regex;
 
     use super::*;
+
+    #[test]
+    fn boss_readiness_does_not_change_bios_retry_policy() {
+        let not_ready = PlatformError::NotReady {
+            message: "configuration not ready".to_string(),
+        };
+        assert!(boss_submission_unavailable(&not_ready));
+        assert!(!bios_config::bmc_unavailable(&not_ready));
+    }
 
     #[tokio::test]
     async fn firmware_upload_entry_holds_capacity_until_transfer_finishes() {
