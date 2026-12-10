@@ -50,6 +50,7 @@ Print help (see a summary with '-h')
 | [`release`](./instance-release.md) | De-allocate instance |
 | [`allocate`](./instance-allocate.md) | Allocate instance |
 | [`update-os`](./instance-update-os.md) | Update instance OS |
+| [`update-extension-services`](./instance-update-extension-services.md) | Replace an instance's extension services |
 | [`update-ib-config`](./instance-update-ib-config.md) | Update instance IB configuration |
 | [`update-nv-link-config`](./instance-update-nv-link-config.md) | Update instance NVLink configuration |
 | [`update-spx-config`](./instance-update-spx-config.md) | Update instance SPX configuration |

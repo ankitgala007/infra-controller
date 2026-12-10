@@ -27,7 +27,8 @@ The extension service ID
 
 `-v, --versions <VERSIONS>`
 
-Version strings to get (optional, leave empty to get all versions)
+Version strings to get (optional, omit --versions to get all non-deleted
+versions)
 
 `--extended`
 
@@ -55,7 +56,7 @@ Print help (see a summary with '-h')
 
 ```sh
 nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567
-nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567 --versions 1.0,1.1
+nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567 --versions V1-T1761856992374052,V2-T1761856992374053
 ```
 
 ---

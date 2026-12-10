@@ -28,7 +28,7 @@ for pool validation, matching, and lifecycle behavior.
 | `fixed_ip` | For `fixed` | Address that NICo reserves for this interface. NICo rejects an unspecified (`0.0.0.0` or `::`), multicast, or IPv4 limited-broadcast (`255.255.255.255`) address, including the IPv4-mapped IPv6 form of each. |
 | `network_segment_type` | No | Optional segment-type guard. Admin CLI manifest and RPC JSON values are Tenant `0`, Admin `1`, Underlay `2`, and HostInband `3`. The corresponding model names are `tenant`, `admin`, `underlay`, and `host_inband`. |
 | `primary` | No | Marks a `host` interface as the host boot interface. At most one `host` interface can set this to `true`. |
-| `nic_type` | No | Legacy segment hint. Use `network_segment_type` for new configurations. |
+| `nic_type` | No | Legacy segment hint. Use `network_segment_type` for segment selection in new configurations. On a BF4 host, an entry with exactly `"CX9"` (case-sensitive) also selects the Astra deployment. Adding the first or removing the last such entry on an existing DPF-ingested BF4 host is [unsupported](#change-bf4-deployment-class). |
 | `fixed_mask`, `fixed_gateway` | No | Compatibility metadata. These fields do not select the managed segment or allocate the address. |
 
 Names are stored in the existing JSONB interface inventory. An entry must supply
@@ -366,6 +366,8 @@ nico-admin-cli -a <api-url> em patch \
 or `null`, and clears it when `interfaces` is `[]`. `em replace-all` has no
 stored list to preserve, so omitted or `null` results in an empty list.
 
+For an existing DPF-ingested BF4 host, `em patch --interfaces`, `em update`, and `em replace-all` must preserve whether any entry has `nic_type` set to exactly `"CX9"`. NICo does not enforce this, and [changing the BF4 deployment class](#change-bf4-deployment-class) is unsupported.
+
 Within a replacement list, omitting `role` for a matching stored MAC preserves
 its physical-interface role. Preserving an omitted `dpu_loopback` role requires
 both the MAC and `fixed_ip` to match the stored loopback. When changing a
@@ -377,6 +379,38 @@ again. Omitting `network_segment_type` clears the stored segment guard.
 
 Clearing the nested interface list does not clear top-level Host BMC address or
 allocation fields.
+
+## Change BF4 Deployment Class
+
+For a DPF-ingested host whose DPU DMI product name NICo recognizes as BF4, NICo selects Astra when any entry in the Expected Machine `interfaces` array has `nic_type` set to exactly `"CX9"` (case-sensitive). Otherwise it selects generic BF4. NICo reads the current declaration each time it selects a deployment, including during DPF provisioning, DPU reprovisioning, and Instance allocation, not only at ingestion. Adding the first exact match changes this selection. Removing or changing the only remaining exact match, including changing its case, also changes it. Reordering entries, editing other metadata, or changing the number of CX9 entries does not reclassify the host while exact-match presence remains unchanged. Other interface-edit and maintenance requirements still apply.
+
+Changing an existing DPF-ingested BF4 host between generic BF4 and Astra is unsupported. NICo provides no qualified transition that covers NIC hardware configuration, persisted Astra DPA interfaces, DPF resources, and the allocation hold throughout the change. This support limit applies even when every `service_vpc_enabled_address_families` list is empty. Preserve exact `"CX9"` presence when editing that host's declaration. Expected Machine edit APIs read and store the declaration without enforcing this support limit. Astra requires a host with exactly one DPU.
+
+Managed-host reset recreates DPF resources but does not rerun Astra NIC initialization or reconcile persisted Astra DPA interfaces. Changing from generic BF4 to Astra can leave those interfaces absent. Changing from Astra to generic BF4 retains those interfaces and can continue sending DOCA Weave attachment configuration for them while `ewethers_config.enabled` and `ewethers_config.astra_enabled` remain `true`. Ordinary DPU reprovisioning, a NICo Core restart, or a discovery refresh also does not provide the required transition. DPF and host Ready status alone does not establish that the NIC hardware and Astra DPA interfaces match the target deployment.
+
+The supported [`Bf3` to `Bf3Gb200` migration](../operations/firmware-updates/dpu-firmware.md#eligibility-and-scheduling) still uses a host-level DPU reprovisioning request covering all attached DPUs. This BF4 support limit does not change that migration.
+
+### Recover an Already Started Change
+
+If an existing DPF-ingested BF4 host's declaration already gained its first or lost its last exact `"CX9"` entry, NICo provides no qualified way to complete or reverse the change. NICo does not perform or verify the NIC hardware and Astra DPA interface work that the target deployment needs. Hold the host out of allocation until that work is complete:
+
+1. Enable [managed-host maintenance mode](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/managed-host/managed-host-maintenance-on.md), or keep it enabled if it is already on. Maintenance mode blocks allocation, including allocations with `allow_unhealthy_machine=true`.
+1. Drain and release the host's Instance, detach its DPU extension services, and wait for all active or terminating Service VPC interfaces to complete cleanup.
+1. Run every NICo Core replica with the same intended `[dpf.deployments.*]` configuration.
+1. With maintenance mode still enabled, resolve the NIC hardware configuration, Astra DPA interfaces, DPF resources, and target readiness. If you use managed-host reset to recreate DPF resources, first meet its health-alert precondition, described after these steps.
+1. Verify that the old `DPUNode`, `DPUDevice`, and `DPU` resources are retired, that the re-ingested DPUs use the intended deployment and are Ready, and that the host is Ready.
+1. Clean up any health report added for recovery, as described after these steps.
+1. If you enabled maintenance mode for this recovery and no other operation requires it, disable it and return the host to allocation or service.
+
+Managed-host reset requires a `HostUpdateInProgress` health alert with `PreventAllocations`. That alert alone does not block allocations with `allow_unhealthy_machine=true`, so it does not replace maintenance mode. Before adding a report, run `nico-admin-cli machine health-report show <host-id>` and record the existing reports. If a report already carries a `HostUpdateInProgress` alert with `PreventAllocations`, reuse it without replacing it and coordinate with the operation responsible for it. Otherwise, confirm that the `host-update` source is absent, add the `host-update` template with a message that identifies the recovery work, and record the added report:
+
+```bash
+nico-admin-cli machine health-report add <host-id> --template host-update --message "<recovery reference>"
+```
+
+Adding a report replaces any existing report from the same source. `nico-admin-cli managed-host reset set --machine <host-id> --update-message "<message>"` adds the same report only when no `host-update` source exists. DPU reprovisioning and automatic DPU firmware updates also write the `host-update` source. Coordinate use of that source throughout recovery.
+
+Before disabling maintenance mode, inspect the reports again. Remove `host-update` with `nico-admin-cli machine health-report remove <host-id> host-update` only if this recovery added it, the report is unchanged, and no other operation requires it. Removal deletes the whole source without checking its message or target. A message or target alone does not prove which operation created or still requires a report. Preserve pre-existing, changed, or uncertain reports and coordinate with the operations responsible for them.
 
 ## Backward Compatibility
 

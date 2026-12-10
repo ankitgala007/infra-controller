@@ -18,7 +18,10 @@ nico-admin-cli extension-service show [-i|--id]
 
 ## DESCRIPTION
 
-Show extension service information
+Display extension service information, including the address families
+required by its service VPC interfaces and the registration lifecycle
+reason. An unavailable family can keep the registration in Creating. Use
+extension-service show-instances to inspect instance attachments.
 
 ## OPTIONS
 
