@@ -4,11 +4,23 @@
 package server
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
@@ -121,6 +133,94 @@ func TestSiteRoutesRequireIdentity(t *testing.T) {
 		// A Site bootstrapping itself authenticates with its OTP.
 		api.CreateSiteCredsRouteName: true,
 	}, open)
+}
+
+// writeKeyPair writes a self signed serving certificate for localhost to
+// certFile and keyFile. Its common name identifies the generation of the
+// pair, which is all these tests need from it.
+func writeKeyPair(t *testing.T, certFile, keyFile, commonName string) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: commonName},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600))
+}
+
+// servingName is the common name of the keypair these tests hand the server.
+const servingName = "site-manager"
+
+func TestServeTLS(t *testing.T) {
+	tests := map[string]struct {
+		// writePair writes the serving keypair before ServeTLS runs. Without
+		// it the paths are missing, which must fail before the port is bound.
+		writePair bool
+		wantErr   bool
+	}{
+		"serves the keypair and asks for an identity": {writePair: true},
+		"an unusable keypair is rejected":             {wantErr: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			certFile := filepath.Join(dir, "tls.crt")
+			keyFile := filepath.Join(dir, "tls.key")
+			if tt.writePair {
+				writeKeyPair(t, certFile, keyFile, servingName)
+			}
+
+			e := echo.New()
+			e.HideBanner = true
+			e.HidePort = true
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			listener, err := ServeTLS(ctx, e, "127.0.0.1:0", certFile, keyFile)
+			if tt.wantErr {
+				assert.Error(t, err, "the command must fail rather than listen without a certificate")
+				return
+			}
+			require.NoError(t, err)
+
+			// The callback runs only if the server asked, and the empty
+			// certificate stands in for a caller that has no identity to
+			// present. The handshake must still complete for it.
+			var asked bool
+			// The certificate is self signed and only proves which keypair
+			// the server holds.
+			conn, err := tls.Dial("tcp", listener.Addr().String(), &tls.Config{
+				InsecureSkipVerify: true, //nolint:gosec
+				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					asked = true
+					return &tls.Certificate{}, nil
+				},
+			})
+			require.NoError(t, err)
+			defer func() {
+				assert.NoError(t, conn.Close())
+			}()
+
+			assert.True(t, asked, "the listener must request a client certificate")
+			certs := conn.ConnectionState().PeerCertificates
+			require.NotEmpty(t, certs)
+			assert.Equal(t, servingName, certs[0].Subject.CommonName)
+		})
+	}
 }
 
 // servers counts the servers built so far, so each one gets its own metrics

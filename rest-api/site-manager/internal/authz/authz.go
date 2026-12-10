@@ -99,7 +99,8 @@ func New(c Config) (*Authorizer, error) {
 		if err != nil || id.Path() == "" || id.String() != identity {
 			return nil, fmt.Errorf("invalid SPIFFE workload identity %q", identity)
 		}
-		if _, exists := allowed[identity]; exists {
+		_, exists := allowed[identity]
+		if exists {
 			return nil, fmt.Errorf("duplicate SPIFFE identity %q", identity)
 		}
 		allowed[identity] = struct{}{}
@@ -166,7 +167,8 @@ func (a *Authorizer) Middleware() echo.MiddlewareFunc {
 			case err != nil:
 				reason = err.Error()
 			default:
-				if _, ok := a.allowed[identity]; !ok {
+				_, ok := a.allowed[identity]
+				if !ok {
 					status = http.StatusForbidden
 					message = "SPIFFE identity is not allowed"
 					reason = "SPIFFE identity is not allowed"
