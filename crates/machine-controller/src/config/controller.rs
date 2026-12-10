@@ -112,8 +112,11 @@ pub struct MachineStateControllerConfig {
     #[serde(default = "MachineStateControllerConfig::max_bios_config_retries_default")]
     pub max_bios_config_retries: u32,
     /// BOSS recovery threshold per operation, shared by submission and job failures.
-    /// Once the completed recovery count exceeds it, submissions no longer trigger power recovery.
-    #[serde(default = "MachineStateControllerConfig::max_boss_retries_default")]
+    /// The threshold is inclusive. Changes require an API restart.
+    #[serde(
+        default = "MachineStateControllerConfig::max_boss_retries_default",
+        deserialize_with = "MachineStateControllerConfig::deserialize_max_boss_retries"
+    )]
     pub max_boss_retries: u32,
     /// Allow new full-lockdown recovery states on Lenovo GB300 (LenovoAMI
     /// HG635N_V2) and Lenovo XCC ThinkSystem SR680a V3. Enable only after
@@ -157,6 +160,23 @@ pub struct MachineStateControllerConfig {
 }
 
 impl MachineStateControllerConfig {
+    // The comparison is inclusive: cap automated recovery at five power cycles per operation.
+    const MAX_BOSS_RETRY_THRESHOLD: u32 = 4;
+
+    fn deserialize_max_boss_retries<'de, D>(deserializer: D) -> Result<u32, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let limit = u32::deserialize(deserializer)?;
+        if limit > Self::MAX_BOSS_RETRY_THRESHOLD {
+            return Err(serde::de::Error::custom(format!(
+                "machine_state_controller.max_boss_retries must be between 0 and {}",
+                Self::MAX_BOSS_RETRY_THRESHOLD
+            )));
+        }
+        Ok(limit)
+    }
+
     // Keep a single inventory check within the controller's default three-minute budget.
     const MAX_SPDM_ATTESTER_SELECTION_TIMEOUT: std::time::Duration =
         std::time::Duration::from_secs(3 * 60);

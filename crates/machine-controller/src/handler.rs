@@ -2105,11 +2105,11 @@ impl MachineStateHandler {
                             SecureEraseBossState::SecureEraseBoss => {
                                 submit_boss_operation(
                                     &bmc,
+                                    mh_snapshot,
                                     boss_controller_id,
                                     secure_erase_boss_context.iteration,
                                     true,
                                     *cleanup_context,
-                                    mh_snapshot.host_snapshot.state.version,
                                     max_retries,
                                 ).await
                             }
@@ -2170,11 +2170,11 @@ impl MachineStateHandler {
                             CreateBossVolumeState::CreateBossVolume => {
                                 submit_boss_operation(
                                     &bmc,
+                                    mh_snapshot,
                                     boss_controller_id,
                                     create_boss_volume_context.iteration,
                                     false,
                                     *cleanup_context,
-                                    mh_snapshot.host_snapshot.state.version,
                                     max_retries,
                                 ).await
                             }
@@ -14337,53 +14337,59 @@ fn boss_submission_unavailable(error: &PlatformError) -> bool {
 /// budget is exhausted. An exhausted rejection waits without changing state.
 async fn submit_boss_operation(
     bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
     boss_controller_id: String,
     iteration: Option<u32>,
     secure_erase: bool,
     cleanup_context: CleanupContext,
-    state_version: ConfigVersion,
     max_retries: u32,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     let storage = bmc
         .storage()
         .map_err(|e| platform_error("storage", e.into()))?;
-    let (result, operation, action) = if secure_erase {
+    let (result, action) = if secure_erase {
         (
             storage.decommission_controller(&boss_controller_id).await,
-            "decommission_controller",
             "decommission",
         )
     } else {
         (
             storage.create_volume(&boss_controller_id, "VD_0").await,
-            "create_volume",
             "create volume",
         )
+    };
+    let operation = BossOperation {
+        machine_id: mh_snapshot.host_snapshot.id,
+        controller_id: boss_controller_id,
+        secure_erase,
     };
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if boss_submission_unavailable(&error) => {
-            return Err(platform_error(operation, error));
+            return Err(platform_error(operation.name(), error));
         }
         Err(error) => {
             let iterations = iteration.unwrap_or_default();
             if iterations > max_retries {
+                operation.warn_failure(iterations, &error, "waiting for manual intervention");
                 return Ok(StateHandlerOutcome::wait(format!(
-                    "BOSS {action} on {boss_controller_id} failed after {iterations} recovery attempts; \
-                     waiting for manual intervention: {error}"
+                    "BOSS {action} on {} failed after {iterations} recovery attempts; \
+                     waiting for manual intervention: {error}",
+                    operation.controller_id,
                 )));
             }
+            let error = platform_error(operation.name(), error);
             return handle_boss_controller_job_error(
-                boss_controller_id,
+                operation,
                 iterations,
-                secure_erase,
                 cleanup_context,
-                BossFailure::Submission(platform_error(operation, error)),
-                state_version.since_state_change(),
+                BossFailure::Submission(error),
+                mh_snapshot.host_snapshot.state.version.since_state_change(),
                 max_retries,
             );
         }
     };
+    let boss_controller_id = operation.controller_id;
     let jid = platform_config::vendor_job_id(&outcome).map(|job_id| job_id.to_string());
     let cleanup_state = if secure_erase {
         CleanupState::SecureEraseBoss {
@@ -14410,26 +14416,65 @@ async fn submit_boss_operation(
     )))
 }
 
-/// Only a failure reported by the BMC can release an existing job after
-/// recovery is exhausted. A status read error does not establish its outcome.
+struct BossOperation {
+    machine_id: HostMachineId,
+    controller_id: String,
+    secure_erase: bool,
+}
+
+impl BossOperation {
+    fn name(&self) -> &'static str {
+        if self.secure_erase {
+            "decommission_controller"
+        } else {
+            "create_volume"
+        }
+    }
+
+    fn warn_failure(
+        &self,
+        recovery_count: u32,
+        error: &impl std::fmt::Display,
+        reason: &'static str,
+    ) {
+        tracing::warn!(
+            machine_id = %self.machine_id,
+            boss_controller_id = %self.controller_id,
+            operation = self.name(),
+            recovery_count,
+            error = %error,
+            reason,
+            "BOSS cleanup operation failed",
+        );
+    }
+}
+
 enum BossFailure {
     Submission(StateHandlerError),
     StatusRead(StateHandlerError),
-    ReportedJob(StateHandlerError),
+    ReportedJob {
+        job_id: VendorJobId,
+        status: OperationStatus,
+    },
 }
 
 fn handle_boss_controller_job_error(
-    boss_controller_id: String,
+    operation: BossOperation,
     iterations: u32,
-    secure_erase_boss_controller: bool,
     cleanup_context: CleanupContext,
     failure: BossFailure,
     time_since_state_change: chrono::TimeDelta,
     max_retries: u32,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
-    let (err, reported_failure) = match failure {
-        BossFailure::Submission(err) | BossFailure::StatusRead(err) => (err, false),
-        BossFailure::ReportedJob(err) => (err, true),
+    let is_submission = matches!(&failure, BossFailure::Submission(_));
+    let (err, terminal_failure, summary) = match failure {
+        BossFailure::Submission(err) => (err, false, "could not submit BOSS operation"),
+        BossFailure::StatusRead(err) => (err, false, "could not read BOSS job status"),
+        BossFailure::ReportedJob { job_id, status } => (
+            StateHandlerError::GenericError(eyre::eyre!("BOSS job {job_id} reported {status:?}")),
+            matches!(status, OperationStatus::Failed { .. }),
+            "BOSS job did not complete",
+        ),
     };
     // Allow five minutes in the current sub-state before recovery. For example,
     // iDRAC can return 404 for a new job before its job service schedules it.
@@ -14438,13 +14483,21 @@ fn handle_boss_controller_job_error(
     }
 
     let recovery_exhausted = iterations > max_retries;
-    if recovery_exhausted && !reported_failure {
+    // An unreadable or paused job may still complete. Retain its ID.
+    if recovery_exhausted && !terminal_failure {
         return Err(StateHandlerError::GenericError(eyre::eyre!(
-            "could not read BOSS job status after {iterations} recovery attempts; waiting for manual intervention: {err}"
+            "{summary} after {iterations} recovery attempts; waiting for manual intervention: {err}"
         )));
     }
 
-    let cleanup_state = match secure_erase_boss_controller {
+    if recovery_exhausted {
+        operation.warn_failure(iterations, &err, "releasing failed job for resubmission");
+    } else if is_submission {
+        operation.warn_failure(iterations, &err, "starting power recovery");
+    }
+
+    let boss_controller_id = operation.controller_id;
+    let cleanup_state = match operation.secure_erase {
         true => CleanupState::SecureEraseBoss {
             secure_erase_boss_context: SecureEraseBossContext {
                 boss_controller_id,
@@ -14495,9 +14548,12 @@ async fn wait_for_boss_controller_job_to_scheduled(
         Ok(status) => status,
         Err(e) => {
             return handle_boss_controller_job_error(
-                boss_controller_id,
+                BossOperation {
+                    machine_id: mh_snapshot.host_snapshot.id,
+                    controller_id: boss_controller_id,
+                    secure_erase: false,
+                },
                 iteration.unwrap_or_default(),
-                false,
                 cleanup_context,
                 BossFailure::StatusRead(platform_error("get_job_state", e)),
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
@@ -14537,16 +14593,16 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 cleanup_context,
             )
         }
-        OperationStatus::Failed { .. } | OperationStatus::NeedsIntervention { .. } => {
+        status @ (OperationStatus::Failed { .. } | OperationStatus::NeedsIntervention { .. }) => {
             return handle_boss_controller_job_error(
-                boss_controller_id,
+                BossOperation {
+                    machine_id: mh_snapshot.host_snapshot.id,
+                    controller_id: boss_controller_id,
+                    secure_erase: false,
+                },
                 iteration.unwrap_or_default(),
-                false,
                 cleanup_context,
-                BossFailure::ReportedJob(StateHandlerError::GenericError(eyre::eyre!(
-                    "CreateBossVolume: job {job_id} failed for {} with state {job_status:#?}",
-                    mh_snapshot.host_snapshot.id,
-                ))),
+                BossFailure::ReportedJob { job_id, status },
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
                 max_retries,
             );
@@ -14635,9 +14691,12 @@ async fn wait_for_boss_controller_job_to_complete(
         Ok(status) => status,
         Err(e) => {
             return handle_boss_controller_job_error(
-                boss_controller_id,
+                BossOperation {
+                    machine_id: mh_snapshot.host_snapshot.id,
+                    controller_id: boss_controller_id,
+                    secure_erase: secure_erase_boss_controller,
+                },
                 iterations,
-                secure_erase_boss_controller,
                 cleanup_context,
                 BossFailure::StatusRead(platform_error("get_job_state", e)),
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
@@ -14678,16 +14737,16 @@ async fn wait_for_boss_controller_job_to_complete(
 
             Ok(StateHandlerOutcome::transition(next_state))
         }
-        // The job has failed; handle error
-        OperationStatus::Failed { .. } | OperationStatus::NeedsIntervention { .. } => {
+        status @ (OperationStatus::Failed { .. } | OperationStatus::NeedsIntervention { .. }) => {
             handle_boss_controller_job_error(
-                boss_controller_id,
+                BossOperation {
+                    machine_id: mh_snapshot.host_snapshot.id,
+                    controller_id: boss_controller_id,
+                    secure_erase: secure_erase_boss_controller,
+                },
                 iterations,
-                secure_erase_boss_controller,
                 cleanup_context,
-                BossFailure::ReportedJob(StateHandlerError::GenericError(eyre::eyre!(
-                    "job {job_id} will not complete because it is in a failure state: {job_status:#?}",
-                ))),
+                BossFailure::ReportedJob { job_id, status },
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
                 max_retries,
             )
@@ -16296,6 +16355,55 @@ mod tests {
         };
         assert!(boss_submission_unavailable(&not_ready));
         assert!(!bios_config::bmc_unavailable(&not_ready));
+    }
+
+    #[test]
+    fn boss_jobs_needing_intervention_are_not_released() {
+        // The drivers backend produces these statuses for Dell jobs. Both
+        // create scheduling and erase/create completion use this policy.
+        let machine_id = "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+            .parse::<HostMachineId>()
+            .unwrap();
+        for (secure_erase, state, expected) in [
+            (
+                true,
+                "Paused",
+                "after 4 recovery attempts; waiting for manual intervention",
+            ),
+            (
+                false,
+                "UserIntervention",
+                "after 4 recovery attempts; waiting for manual intervention",
+            ),
+        ] {
+            let result = handle_boss_controller_job_error(
+                BossOperation {
+                    machine_id,
+                    controller_id: "BOSS.1".to_string(),
+                    secure_erase,
+                },
+                4,
+                CleanupContext::Deprovision,
+                BossFailure::ReportedJob {
+                    job_id: VendorJobId::new("JID_boss_retry".to_string()).unwrap(),
+                    status: OperationStatus::NeedsIntervention {
+                        state: state.to_string(),
+                    },
+                },
+                chrono::TimeDelta::minutes(10),
+                3,
+            );
+            let Err(error) = result else {
+                panic!("{state}: expected an error that leaves the job in polling");
+            };
+            let reason = error.to_string();
+            assert!(
+                reason.contains(expected)
+                    && reason.contains(state)
+                    && reason.contains("JID_boss_retry"),
+                "{reason}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -358,26 +358,35 @@ current sub-state is five minutes old. During that grace period, NICo can
 retry a failed submission on the next controller iteration.
 
 Recovery powers off the host, resets the BMC, and powers the host back on.
-Returning to submission increments the completed recovery count. When the
-count exceeds `machine_state_controller.max_boss_retries` (default `3`),
-NICo retries failed submissions on subsequent controller iterations without
-another power recovery. If the BMC reports a failed job or a job that needs
-intervention, NICo returns to submission after the grace period. If reading
-job status fails above the threshold, NICo keeps polling that job.
+Returning to submission increments the completed recovery count. Recovery is
+allowed while that count is at or below `machine_state_controller.max_boss_retries`.
+A threshold of `0` allows one recovery; the default `3` allows four. Values
+from `0` through `4` are accepted. NICo reads the setting at startup; changes
+require an API restart.
+
+Above the threshold, NICo retries failed submissions on subsequent controller
+iterations without another power recovery. After the grace period, only a
+BMC-reported terminal job failure returns to submission. If the job needs
+intervention or its status cannot be read, NICo keeps the job ID and reports
+that manual intervention is needed.
 
 Check the `Reason` field in
 `nico-admin-cli -a <core-api-url> managed-host show <machine-id>`. A rejected
 submission above the recovery threshold reports the controller, operation,
 completed recovery count, and that NICo is waiting for manual intervention.
-A BMC connection error can appear instead; no request is sent when the
-controller cannot connect. Restore BMC access, resolve the BMC or storage
-error using your site's approved procedure, and check `Reason` again. If the
-failure persists, contact your site's hardware support team.
+A BMC connection error can appear instead. If connecting to the BMC fails
+before submission, NICo sends no storage request. A transport error during
+the storage operation does not establish whether the BMC received the write.
+Restore BMC access, resolve the BMC or storage error using your site's
+approved procedure, and check `Reason` again. If the failure persists,
+contact your site's hardware support team.
 
-Check Redfish job status if a job exists. Do not create `VD_0` by hand: let
-NICo submit volume creation and verify the resulting job. An empty volume
-collection does not resume erase. Erase advances after the decommission job
-completes or through the existing pre-job zero-drive skip.
+Check Redfish job status if a job exists. A successful submission without a
+vendor job ID leaves NICo in the polling sub-state with a missing-job-ID
+error; NICo does not submit again from that state. Do not create `VD_0` by
+hand: let NICo submit volume creation and verify the resulting job. An empty
+volume collection does not resume erase. Erase advances after the
+decommission job completes or through the existing pre-job zero-drive skip.
 
 ### InfiniBand Cleanup
 

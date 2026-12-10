@@ -6948,6 +6948,28 @@ path = "credentials.yaml"
     }
 
     #[test]
+    fn machine_controller_config_bounds_boss_recovery_threshold() {
+        use carbide_test_support::Outcome::{Fails, Yields};
+        use carbide_test_support::scenarios;
+
+        scenarios!(
+            run = |limit: u32| {
+                let config = serde_json::json!({"max_boss_retries": limit});
+                serde_json::from_value::<MachineStateControllerConfig>(config)
+                    .map(|config| config.max_boss_retries)
+                    .map_err(drop)
+            };
+            "inclusive thresholds" {
+                0 => Yields(0),
+                4 => Yields(4),
+            }
+            "above the hard maximum" {
+                5 => Fails,
+            }
+        );
+    }
+
+    #[test]
     fn full_lockdown_recovery_requires_explicit_opt_in() {
         let omitted: MachineStateControllerConfig = serde_json::from_str("{}").unwrap();
         assert!(!omitted.full_lockdown_recovery_enabled);

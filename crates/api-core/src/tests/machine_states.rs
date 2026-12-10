@@ -2013,7 +2013,7 @@ async fn boss_transport_error() -> libredfish::RedfishError {
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap();
-    let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         tokio::join!(client.get(format!("http://{address}")).send(), async move {
             drop(listener.accept().await.unwrap())
         })
@@ -2032,6 +2032,7 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
         Error {
             message: &'static str,
             writes: usize,
+            retry_job: Option<&'static str>,
         },
         Recover,
         Resubmit,
@@ -2088,7 +2089,7 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
                 age_minutes: 10,
                 iteration: 2,
                 error: boss_transport_error().await,
-                expect: Outcome::Error { message: "unreachable", writes: 1 },
+                expect: Outcome::Error { message: "unreachable", writes: 1, retry_job: None },
             },
             // HTTP unavailability stays out of recovery after the grace period.
             Case {
@@ -2096,7 +2097,7 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
                 age_minutes: 10,
                 iteration: 1,
                 error: boss_http_error(http::StatusCode::SERVICE_UNAVAILABLE),
-                expect: Outcome::Error { message: "HTTP status 503", writes: 1 },
+                expect: Outcome::Error { message: "HTTP status 503", writes: 1, retry_job: None },
             },
             // The legacy message reaches the BOSS-only typed readiness check.
             Case {
@@ -2106,7 +2107,11 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
                 error: libredfish::RedfishError::GenericError {
                     error: "the lifecycle controller is not ready to accept provisioning requests; lc_status: Busy".to_string(),
                 },
-                expect: Outcome::Error { message: "the lifecycle controller is not ready", writes: 1 },
+                expect: Outcome::Error {
+                    message: "the lifecycle controller is not ready",
+                    writes: 1,
+                    retry_job: Some(BOSS_RETRY_JOB),
+                },
             },
             // The grace period delays recovery, not the storage write.
             Case {
@@ -2114,7 +2119,7 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
                 age_minutes: 0,
                 iteration: 1,
                 error: rejected(),
-                expect: Outcome::Error { message: "HTTP status 500", writes: 2 },
+                expect: Outcome::Error { message: "HTTP status 500", writes: 2, retry_job: None },
             },
             // The configured threshold is inclusive for recovery.
             Case {
@@ -2148,11 +2153,19 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
             let start = boss_retry_state(erase, iteration, None, false);
             set_host_controller_state_stuck_in(&env, mh.id, &start, age_minutes).await;
             let before = mh.host().db_machine(&env.pool).await;
-            let results = [
-                Err(error),
-                Err(rejected()),
-                Ok(Some(BOSS_RETRY_JOB.to_string())),
-            ];
+            let results = match expect {
+                Outcome::Error {
+                    retry_job: Some(job_id),
+                    ..
+                } => {
+                    vec![Err(error), Ok(Some(job_id.to_string()))]
+                }
+                _ => vec![
+                    Err(error),
+                    Err(rejected()),
+                    Ok(Some(BOSS_RETRY_JOB.to_string())),
+                ],
+            };
             if erase {
                 env.redfish_sim.script_boss_decommission(&bmc_host, results);
             } else {
@@ -2194,7 +2207,11 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
             let host = mh.host().db_machine(&env.pool).await;
             assert_writes(1);
             match expect {
-                Outcome::Error { message, writes } => {
+                Outcome::Error {
+                    message,
+                    writes,
+                    retry_job,
+                } => {
                     for count in 1..=writes {
                         if count > 1 {
                             env.run_machine_state_controller_iteration_no_requeue()
@@ -2213,6 +2230,17 @@ async fn test_dell_boss_submission_recovery(pool: sqlx::PgPool) {
                             current.controller_state_outcome
                         );
                         assert_writes(count);
+                    }
+                    if let Some(job_id) = retry_job {
+                        env.run_machine_state_controller_iteration_no_requeue()
+                            .await;
+                        let accepted = mh.host().db_machine(&env.pool).await;
+                        assert_eq!(
+                            accepted.current_state(),
+                            &boss_retry_state(erase, iteration, Some(job_id), false),
+                            "{name}"
+                        );
+                        assert_writes(writes + 1);
                     }
                 }
                 Outcome::Recover => {
@@ -2362,13 +2390,14 @@ async fn test_dell_boss_exhausted_job_failure(pool: sqlx::PgPool) {
     // distinct branch as well as the two operation-specific completion modes.
     for (erase, scheduled) in [(true, true), (false, false), (false, true)] {
         let start = boss_retry_state(erase, 4, Some(BOSS_RETRY_JOB), scheduled);
-        for (name, reported_state, expected, lookup_error) in [
+        for (name, reported_state, expected, lookup_error, retry_job) in [
             // A failed lookup is not evidence that the job failed.
             (
                 "lookup failed",
                 None,
                 start.clone(),
                 Some("HTTP status 503"),
+                None,
             ),
             // A reported failure releases the job so the next iteration can submit.
             (
@@ -2376,6 +2405,7 @@ async fn test_dell_boss_exhausted_job_failure(pool: sqlx::PgPool) {
                 Some(libredfish::JobState::Failed),
                 boss_retry_state(erase, 4, None, false),
                 None,
+                Some(BOSS_RETRY_JOB),
             ),
         ] {
             set_host_controller_state_stuck_in(&env, mh.id, &start, 10).await;
@@ -2426,6 +2456,50 @@ async fn test_dell_boss_exhausted_job_failure(pool: sqlx::PgPool) {
                 create_before,
                 "{name}"
             );
+            if let Some(job_id) = retry_job {
+                let accepted = [Ok(Some(job_id.to_string()))];
+                if erase {
+                    env.redfish_sim
+                        .script_boss_decommission(&bmc_host, accepted);
+                } else {
+                    env.redfish_sim.script_boss_create(&bmc_host, accepted);
+                }
+                let checkpoint = env.redfish_sim.timepoint();
+                env.run_machine_state_controller_iteration_no_requeue()
+                    .await;
+                let host = mh.host().db_machine(&env.pool).await;
+                assert_eq!(
+                    host.current_state(),
+                    &boss_retry_state(erase, 4, Some(job_id), false),
+                    "{name}"
+                );
+                let actions = env
+                    .redfish_sim
+                    .actions_since(&checkpoint)
+                    .for_host(&bmc_host);
+                if erase {
+                    assert!(
+                        matches!(
+                            actions.as_slice(),
+                            [RedfishSimAction::DecommissionStorageController { controller_id }]
+                                if controller_id == BOSS_RETRY_CONTROLLER
+                        ),
+                        "{name}: {actions:?}"
+                    );
+                } else {
+                    assert!(actions.is_empty(), "{name}: {actions:?}");
+                }
+                let expected_creates = if erase {
+                    vec![]
+                } else {
+                    vec![(BOSS_RETRY_CONTROLLER.to_string(), "VD_0".to_string())]
+                };
+                assert_eq!(
+                    env.redfish_sim.boss_create_requests(&bmc_host)[create_before..],
+                    expected_creates,
+                    "{name}"
+                );
+            }
         }
     }
 }
